@@ -24,14 +24,32 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
+          if [[ "${HANDSHAKE_BOUNDED:-}" != 1 ]]; then
+            export HANDSHAKE_BOUNDED=1
+            exec timeout --signal=KILL 120s bash "$0"
+          fi
           readonly API="repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER"
-          BODY="$(gh api "$API" --jq '.body // ""')"
+          readonly DEADLINE=$((SECONDS + 120))
+          api() {
+            local remaining=$((DEADLINE - SECONDS))
+            if (( remaining <= 0 )); then
+              return 124
+            fi
+            timeout --signal=KILL "${remaining}s" gh api "$@"
+          }
+          BODY="$(api "$API" --jq '.body // ""')" || {
+            printf '%s\n' 'timed out reading pull request handshake state' >&2
+            exit 1
+          }
           FIRST_LINE="${BODY%%$'\n'*}"
           if [[ "$FIRST_LINE" != 'automerge: yes' ]]; then
             exit 0
           fi
-          for _attempt in $(seq 1 24); do
-            PULL_REQUEST="$(gh api "$API")"
+          while (( SECONDS < DEADLINE )); do
+            PULL_REQUEST="$(api "$API")" || {
+              printf '%s\n' 'timed out reading pull request handshake state' >&2
+              exit 1
+            }
             CURRENT_HEAD="$(jq -r '.head.sha' <<< "$PULL_REQUEST")"
             CURRENT_TITLE="$(jq -r '.title' <<< "$PULL_REQUEST")"
             AUTO_MERGE="$(jq -c '.auto_merge // empty' <<< "$PULL_REQUEST")"
@@ -40,7 +58,14 @@ jobs:
               [[ "$(jq -r '.commit_title' <<< "$AUTO_MERGE")" == "$CURRENT_TITLE" ]]; then
               exit 0
             fi
-            sleep 5
+            REMAINING=$((DEADLINE - SECONDS))
+            if (( REMAINING <= 0 )); then
+              break
+            elif (( REMAINING < 5 )); then
+              sleep "$REMAINING"
+            else
+              sleep 5
+            fi
           done
           printf '%s\n' 'timed out waiting for the matching auto-merge request' >&2
           exit 1
