@@ -95,7 +95,7 @@ jobs:
 
           git_with_token() {
             GIT_CONFIG_COUNT=1 \
-              GIT_CONFIG_KEY_0="http.$REPOSITORY_URL/.extraheader" \
+              GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
               GIT_CONFIG_VALUE_0="$AUTH_HEADER" \
               git "$@"
           }
@@ -110,7 +110,8 @@ jobs:
             EVENTS="$(jq -cn --argjson events "$EVENTS" --argjson event "$1" '$events + [$event]')"
           }
 
-          BASE_SHA="$(git rev-parse HEAD)"
+          git_with_token fetch --no-tags origin "refs/heads/$BASE_BRANCH"
+          BASE_SHA="$(git rev-parse FETCH_HEAD)"
           EVENTS='[]'
           PR_NUMBER=''
           PR_NODE=''
