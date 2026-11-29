@@ -84,7 +84,6 @@ jobs:
           readonly OWNER=tailrocks
           readonly BASE_BRANCH=tap-experiment
           readonly TITLE="experiment $CASE $PAYLOAD"
-          readonly REPOSITORY_URL="https://github.com/$REPOSITORY"
           AUTH_HEADER="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
           COMMIT_IDENTITY="$(gh api users/tailrocks-lab-tap-bot%5Bbot%5D)"
           BOT_LOGIN="$(jq -r '.login' <<< "$COMMIT_IDENTITY")"
