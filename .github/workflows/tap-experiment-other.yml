@@ -1,0 +1,101 @@
+name: Tap experiment other
+on:
+  pull_request:
+    branches:
+      - tap-experiment
+permissions: {}
+jobs:
+  other-required:
+    name: Other required
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Check out pull request merge commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Wait for requested auto-merge
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          if [[ "${HANDSHAKE_BOUNDED:-}" != 1 ]]; then
+            export HANDSHAKE_BOUNDED=1
+            set +e
+            timeout --signal=KILL 120s bash "$0"
+            STATUS=$?
+            set -e
+            if (( STATUS == 124 || STATUS == 137 )); then
+              printf '%s\n' 'timed out waiting for the matching auto-merge request' >&2
+              exit 1
+            fi
+            exit "$STATUS"
+          fi
+          readonly API="repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER"
+          readonly DEADLINE=$((SECONDS + 119))
+          api() {
+            local remaining=$((DEADLINE - SECONDS))
+            if (( remaining <= 0 )); then
+              return 124
+            fi
+            timeout --signal=KILL "${remaining}s" gh api "$@"
+          }
+          BODY="$(api "$API" --jq '.body // ""')" || {
+            printf '%s\n' 'timed out reading pull request handshake state' >&2
+            exit 1
+          }
+          FIRST_LINE="${BODY%%$'\n'*}"
+          if [[ "$FIRST_LINE" != 'automerge: yes' ]]; then
+            exit 0
+          fi
+          while (( SECONDS < DEADLINE )); do
+            PULL_REQUEST="$(api "$API")" || {
+              printf '%s\n' 'timed out reading pull request handshake state' >&2
+              exit 1
+            }
+            CURRENT_HEAD="$(jq -r '.head.sha' <<< "$PULL_REQUEST")"
+            CURRENT_TITLE="$(jq -r '.title' <<< "$PULL_REQUEST")"
+            AUTO_MERGE="$(jq -c '.auto_merge // empty' <<< "$PULL_REQUEST")"
+            if [[ "$CURRENT_HEAD" == "$HEAD_SHA" && -n "$AUTO_MERGE" ]] && \
+              [[ "$(jq -r '.merge_method' <<< "$AUTO_MERGE")" == squash ]] && \
+              [[ "$(jq -r '.commit_title' <<< "$AUTO_MERGE")" == "$CURRENT_TITLE" ]]; then
+              exit 0
+            fi
+            REMAINING=$((DEADLINE - SECONDS))
+            if (( REMAINING <= 0 )); then
+              break
+            elif (( REMAINING < 5 )); then
+              sleep "$REMAINING"
+            else
+              sleep 5
+            fi
+          done
+          printf '%s\n' 'timed out waiting for the matching auto-merge request' >&2
+          exit 1
+      - name: Hold when a formula contains the exact line
+        run: |
+          set -euo pipefail
+          if [[ ! -d Formula ]]; then
+            exit 0
+          fi
+          set +e
+          grep -rx -- hold Formula >/dev/null
+          STATUS=$?
+          set -e
+          case "$STATUS" in
+            0)
+              printf '%s\n' 'formula hold requested' >&2
+              exit 1
+              ;;
+            1)
+              exit 0
+              ;;
+            *)
+              exit "$STATUS"
+              ;;
+          esac
