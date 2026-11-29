@@ -1,0 +1,68 @@
+name: Tap experiment other
+on:
+  pull_request:
+    branches:
+      - tap-experiment
+permissions: {}
+jobs:
+  other-required:
+    name: Other required
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Check out pull request merge commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Wait for requested auto-merge
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          readonly API="repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER"
+          BODY="$(gh api "$API" --jq '.body // ""')"
+          FIRST_LINE="${BODY%%$'\n'*}"
+          if [[ "$FIRST_LINE" != 'automerge: yes' ]]; then
+            exit 0
+          fi
+          for _attempt in $(seq 1 24); do
+            PULL_REQUEST="$(gh api "$API")"
+            CURRENT_HEAD="$(jq -r '.head.sha' <<< "$PULL_REQUEST")"
+            CURRENT_TITLE="$(jq -r '.title' <<< "$PULL_REQUEST")"
+            AUTO_MERGE="$(jq -c '.auto_merge // empty' <<< "$PULL_REQUEST")"
+            if [[ "$CURRENT_HEAD" == "$HEAD_SHA" && -n "$AUTO_MERGE" ]] && \
+              [[ "$(jq -r '.merge_method' <<< "$AUTO_MERGE")" == squash ]] && \
+              [[ "$(jq -r '.commit_title' <<< "$AUTO_MERGE")" == "$CURRENT_TITLE" ]]; then
+              exit 0
+            fi
+            sleep 5
+          done
+          printf '%s\n' 'timed out waiting for the matching auto-merge request' >&2
+          exit 1
+      - name: Hold when a formula contains the exact line
+        run: |
+          set -euo pipefail
+          if [[ ! -d Formula ]]; then
+            exit 0
+          fi
+          set +e
+          grep -rx -- hold Formula >/dev/null
+          STATUS=$?
+          set -e
+          case "$STATUS" in
+            0)
+              printf '%s\n' 'formula hold requested' >&2
+              exit 1
+              ;;
+            1)
+              exit 0
+              ;;
+            *)
+              exit "$STATUS"
+              ;;
+          esac

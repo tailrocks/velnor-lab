@@ -1,0 +1,389 @@
+name: Tap experiment
+on:
+  workflow_dispatch:
+    inputs:
+      case:
+        description: Experiment case
+        type: choice
+        required: true
+        options:
+          - fresh
+          - rerun
+          - strict-a
+          - strict-b
+          - owned
+          - direct-control
+      payload:
+        description: Formula payload
+        type: choice
+        required: true
+        options:
+          - one
+          - hold
+          - three
+      automerge:
+        description: Auto-merge request
+        type: choice
+        required: true
+        options:
+          - yes
+          - no
+permissions: {}
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Validate inputs
+        env:
+          CASE: ${{ inputs.case }}
+          PAYLOAD: ${{ inputs.payload }}
+          AUTOMERGE: ${{ inputs.automerge }}
+        run: |
+          set -euo pipefail
+          case "$CASE" in
+            fresh|rerun|strict-a|strict-b|owned|direct-control) ;;
+            *) printf '%s\n' 'invalid case' >&2; exit 1 ;;
+          esac
+          case "$PAYLOAD" in
+            one|hold|three) ;;
+            *) printf '%s\n' 'invalid payload' >&2; exit 1 ;;
+          esac
+          case "$AUTOMERGE" in
+            yes|no) ;;
+            *) printf '%s\n' 'invalid automerge choice' >&2; exit 1 ;;
+          esac
+      - name: Mint lab-only App token
+        id: app-token
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          client-id: ${{ secrets.TAP_BOT_APP_ID }}
+          private-key: ${{ secrets.TAP_BOT_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+          permission-contents: write
+          permission-pull-requests: write
+      - name: Check out experiment base
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: tap-experiment
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Reconcile experiment proposal
+        env:
+          CASE: ${{ inputs.case }}
+          PAYLOAD: ${{ inputs.payload }}
+          AUTOMERGE: ${{ inputs.automerge }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+        run: |
+          set -euo pipefail
+
+          readonly REPOSITORY=tailrocks/velnor-lab
+          readonly OWNER=tailrocks
+          readonly BASE_BRANCH=tap-experiment
+          readonly TITLE="experiment $CASE $PAYLOAD"
+          readonly REPOSITORY_URL="https://github.com/$REPOSITORY"
+          AUTH_HEADER="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+          COMMIT_IDENTITY="$(gh api users/tailrocks-lab-tap-bot%5Bbot%5D)"
+          BOT_LOGIN="$(jq -r '.login' <<< "$COMMIT_IDENTITY")"
+          BOT_ID="$(jq -r '.id' <<< "$COMMIT_IDENTITY")"
+          BOT_EMAIL="$BOT_ID+$BOT_LOGIN@users.noreply.github.com"
+          SIGNOFF="Signed-off-by: $BOT_LOGIN <$BOT_EMAIL>"
+          readonly AUTH_HEADER COMMIT_IDENTITY BOT_LOGIN BOT_ID BOT_EMAIL SIGNOFF
+
+          git_with_token() {
+            GIT_CONFIG_COUNT=1 \
+              GIT_CONFIG_KEY_0="http.$REPOSITORY_URL/.extraheader" \
+              GIT_CONFIG_VALUE_0="$AUTH_HEADER" \
+              git "$@"
+          }
+
+          graphql_pr() {
+            gh api graphql \
+              -F number="$PR_NUMBER" \
+              -f query="query(\$number:Int!){repository(owner:\"tailrocks\",name:\"velnor-lab\"){pullRequest(number:\$number){id title state headRefOid mergeStateStatus autoMergeRequest{mergeMethod commitHeadline commitBody enabledBy{__typename login}}}}}"
+          }
+
+          add_event() {
+            EVENTS="$(jq -cn --argjson events "$EVENTS" --argjson event "$1" '$events + [$event]')"
+          }
+
+          BASE_SHA="$(git rev-parse HEAD)"
+          EVENTS='[]'
+          PR_NUMBER=''
+          PR_NODE=''
+          PREVIOUS_HEAD=''
+          LEASE_SHA=''
+          RESULTING_HEAD=''
+          PATH_RESULT=none
+          MUTATION_METHOD=''
+          MUTATION_HEADLINE=''
+          MUTATION_BODY=''
+          ENABLE_EXPECTED_HEAD=''
+          ENABLED_BY_TYPE=''
+          ENABLED_BY_LOGIN=''
+          FINAL_FAILURE=0
+
+          if [[ "$CASE" == direct-control ]]; then
+            git checkout --detach "$BASE_SHA"
+            mkdir -p Formula
+            printf '%s\n' "$PAYLOAD" > Formula/direct-control.txt
+            git add Formula/direct-control.txt
+            GIT_AUTHOR_NAME="$BOT_LOGIN" GIT_AUTHOR_EMAIL="$BOT_EMAIL" \
+              GIT_COMMITTER_NAME="$BOT_LOGIN" GIT_COMMITTER_EMAIL="$BOT_EMAIL" \
+              git commit -m "experiment direct-control $PAYLOAD" -m "$SIGNOFF"
+            ATTEMPTED_SHA="$(git rev-parse HEAD)"
+            PUSH_RC=0
+            if git_with_token push origin "HEAD:refs/heads/$BASE_BRANCH"; then
+              PUSH_RC=0
+            else
+              PUSH_RC=$?
+            fi
+            AFTER_SHA="$(git_with_token ls-remote origin "refs/heads/$BASE_BRANCH" | awk 'NR == 1 {print $1}')"
+            jq -cn \
+              --arg attemptedSha "$ATTEMPTED_SHA" \
+              --arg ref "refs/heads/$BASE_BRANCH" \
+              --arg beforeSha "$BASE_SHA" \
+              --arg afterSha "$AFTER_SHA" \
+              --argjson pushExitCode "$PUSH_RC" \
+              '{attemptedSha:$attemptedSha,ref:$ref,beforeSha:$beforeSha,afterSha:$afterSha,pushExitCode:$pushExitCode}' \
+              | sed 's/^/RECORD /'
+            exit 0
+          fi
+
+          case "$CASE" in
+            fresh|rerun|strict-a|strict-b)
+              PROPOSAL_BRANCH="velnor/formula/$CASE"
+              PROPOSAL_FILE="Formula/$CASE.txt"
+              ;;
+            owned)
+              PROPOSAL_BRANCH=velnor/formula/owned
+              PROPOSAL_FILE=.github/tap-experiment-owned.txt
+              ;;
+          esac
+
+          REMOTE_SHA="$(git_with_token ls-remote --heads origin "refs/heads/$PROPOSAL_BRANCH" | awk 'NR == 1 {print $1}')"
+          PREVIOUS_HEAD="$REMOTE_SHA"
+          IDENTICAL=false
+          if [[ -n "$REMOTE_SHA" ]]; then
+            git_with_token fetch --no-tags origin "refs/heads/$PROPOSAL_BRANCH"
+            FETCHED_SHA=FETCH_HEAD
+            if git show "$FETCHED_SHA:$PROPOSAL_FILE" > "$RUNNER_TEMP/proposal-current" 2>/dev/null && \
+              printf '%s\n' "$PAYLOAD" > "$RUNNER_TEMP/proposal-wanted" && \
+              cmp -s "$RUNNER_TEMP/proposal-current" "$RUNNER_TEMP/proposal-wanted" && \
+              [[ "$(git rev-parse "$FETCHED_SHA^" 2>/dev/null || true)" == "$BASE_SHA" ]]; then
+              IDENTICAL=true
+            fi
+          fi
+
+          PR_RESPONSE="$(gh api "repos/$REPOSITORY/pulls?state=open&head=$OWNER:$PROPOSAL_BRANCH&base=$BASE_BRANCH")"
+          PR_COUNT="$(jq 'length' <<< "$PR_RESPONSE")"
+          if (( PR_COUNT > 1 )); then
+            printf '%s\n' 'more than one open proposal pull request' >&2
+            exit 1
+          fi
+          if (( PR_COUNT == 1 )); then
+            PR_NUMBER="$(jq -r '.[0].number' <<< "$PR_RESPONSE")"
+            PR_NODE="$(jq -r '.[0].node_id' <<< "$PR_RESPONSE")"
+            PR_BODY="$(jq -r '.[0].body // ""' <<< "$PR_RESPONSE")"
+            OLD_TITLE="$(jq -r '.[0].title' <<< "$PR_RESPONSE")"
+            AUTO_REQUEST="$(graphql_pr)"
+            AUTO_MERGE="$(jq -c '.data.repository.pullRequest.autoMergeRequest' <<< "$AUTO_REQUEST")"
+            if [[ "$AUTO_MERGE" != null ]]; then
+              AUTO_METHOD="$(jq -r '.mergeMethod' <<< "$AUTO_MERGE")"
+              AUTO_HEADLINE="$(jq -r '.commitHeadline' <<< "$AUTO_MERGE")"
+              AUTO_BODY="$(jq -r '.commitBody // ""' <<< "$AUTO_MERGE")"
+              if [[ "$AUTOMERGE" == no || "$AUTO_METHOD" != SQUASH || "$AUTO_HEADLINE" != "$TITLE" || "$AUTO_BODY" != "$SIGNOFF" ]]; then
+                DISABLE_RESPONSE="$(gh api graphql \
+                  -F pullRequestId="$PR_NODE" \
+                  -f query="mutation(\$pullRequestId:ID!){disablePullRequestAutoMerge(input:{pullRequestId:\$pullRequestId}){pullRequest{id autoMergeRequest{enabledAt}}}}")"
+                add_event "$(jq -cn --argjson response "$DISABLE_RESPONSE" '{type:"disable_auto_merge",response:$response}')"
+                DISABLED_READ="$(graphql_pr)"
+                add_event "$(jq -cn --argjson read "$DISABLED_READ" '{type:"read_after_disable",read:$read}')"
+                AUTO_MERGE="$(jq -c '.data.repository.pullRequest.autoMergeRequest' <<< "$DISABLED_READ")"
+                if [[ "$AUTO_MERGE" != null ]]; then
+                  printf '%s\n' 'auto-merge remained enabled after disable mutation' >&2
+                  FINAL_FAILURE=1
+                fi
+              fi
+            else
+              add_event '{"type":"disable_auto_merge","outcome":"skipped","reason":"no existing request"}'
+            fi
+
+            FIRST_LINE="${PR_BODY%%$'\n'*}"
+            if [[ "$PR_BODY" == *$'\n'* ]]; then
+              REMAINDER="${PR_BODY#*$'\n'}"
+            else
+              REMAINDER=''
+            fi
+            NEW_BODY="automerge: $AUTOMERGE"
+            if [[ -n "$REMAINDER" ]]; then
+              NEW_BODY+=$'\n'"$REMAINDER"
+            fi
+            if [[ "$FIRST_LINE" != "automerge: $AUTOMERGE" ]]; then
+              gh api --method PATCH "repos/$REPOSITORY/pulls/$PR_NUMBER" -f body="$NEW_BODY" > /dev/null
+              add_event '{"type":"patch_body","outcome":"updated"}'
+            else
+              add_event '{"type":"patch_body","outcome":"skipped","reason":"already reconciled"}'
+            fi
+          else
+            add_event '{"type":"disable_auto_merge","outcome":"skipped","reason":"pull request not created yet"}'
+          fi
+
+          if [[ "$IDENTICAL" == false ]]; then
+            git checkout --detach "$BASE_SHA"
+            git checkout -B "$PROPOSAL_BRANCH"
+            mkdir -p "$(dirname "$PROPOSAL_FILE")"
+            printf '%s\n' "$PAYLOAD" > "$PROPOSAL_FILE"
+            git add "$PROPOSAL_FILE"
+            GIT_AUTHOR_NAME="$BOT_LOGIN" GIT_AUTHOR_EMAIL="$BOT_EMAIL" \
+              GIT_COMMITTER_NAME="$BOT_LOGIN" GIT_COMMITTER_EMAIL="$BOT_EMAIL" \
+              git commit -m "$TITLE" -m "$SIGNOFF"
+            LEASE_SHA="$(git rev-parse HEAD)"
+            PUSH_RC=0
+            if [[ -n "$REMOTE_SHA" ]]; then
+              if git_with_token push --force-with-lease="refs/heads/$PROPOSAL_BRANCH:$REMOTE_SHA" origin "HEAD:refs/heads/$PROPOSAL_BRANCH"; then
+                PUSH_RC=0
+              else
+                PUSH_RC=$?
+              fi
+            else
+              if git_with_token push --force-with-lease="refs/heads/$PROPOSAL_BRANCH:" origin "HEAD:refs/heads/$PROPOSAL_BRANCH"; then
+                PUSH_RC=0
+              else
+                PUSH_RC=$?
+              fi
+            fi
+            RESULTING_HEAD="$(git_with_token ls-remote --heads origin "refs/heads/$PROPOSAL_BRANCH" | awk 'NR == 1 {print $1}')"
+            add_event "$(jq -cn --arg attemptedSha "$LEASE_SHA" --arg resultingHead "$RESULTING_HEAD" --argjson exitCode "$PUSH_RC" '{type:"push",attemptedSha:$attemptedSha,resultingHead:$resultingHead,exitCode:$exitCode}')"
+            if (( PUSH_RC != 0 )); then
+              if [[ -n "$PR_NUMBER" ]]; then
+                FAILED_READ="$(graphql_pr)"
+                FAILED_AUTO_MERGE="$(jq -c '.data.repository.pullRequest.autoMergeRequest' <<< "$FAILED_READ")"
+                if [[ "$FAILED_AUTO_MERGE" != null ]]; then
+                  FAILED_DISABLE="$(gh api graphql \
+                    -F pullRequestId="$PR_NODE" \
+                    -f query="mutation(\$pullRequestId:ID!){disablePullRequestAutoMerge(input:{pullRequestId:\$pullRequestId}){pullRequest{id autoMergeRequest{enabledAt}}}}")"
+                  add_event "$(jq -cn --argjson response "$FAILED_DISABLE" '{type:"disable_after_failed_lease",response:$response}')"
+                  FAILED_READ="$(graphql_pr)"
+                fi
+                FAILED_TITLE="$(jq -r '.data.repository.pullRequest.title' <<< "$FAILED_READ")"
+                FAILED_AUTO_MERGE="$(jq -c '.data.repository.pullRequest.autoMergeRequest' <<< "$FAILED_READ")"
+                add_event "$(jq -cn --arg oldTitle "$OLD_TITLE" --arg title "$FAILED_TITLE" --argjson read "$FAILED_READ" '{type:"read_after_failed_lease",titleUnchanged:($oldTitle==$title),title:$title,read:$read}')"
+                if [[ "$FAILED_TITLE" != "$OLD_TITLE" || "$FAILED_AUTO_MERGE" != null ]]; then
+                  FINAL_FAILURE=1
+                fi
+              fi
+              jq -cn \
+                --argjson pullRequestNumber "${PR_NUMBER:-null}" \
+                --arg previousHead "$PREVIOUS_HEAD" \
+                --arg leaseSha "$LEASE_SHA" \
+                --arg resultingHead "$RESULTING_HEAD" \
+                --arg path none \
+                --arg commitHeadline '' \
+                --arg commitBody '' \
+                --argjson events "$EVENTS" \
+                '{pullRequestNumber:$pullRequestNumber,previousHead:$previousHead,leaseSha:$leaseSha,resultingHead:$resultingHead,path:$path,mergeMethod:null,commitHeadline:$commitHeadline,commitBody:$commitBody,events:$events}' \
+                | sed 's/^/RECORD /'
+              exit 0
+            fi
+          else
+            LEASE_SHA="$REMOTE_SHA"
+            RESULTING_HEAD="$REMOTE_SHA"
+            add_event '{"type":"push","outcome":"skipped","reason":"bytes and parent already match"}'
+          fi
+
+          if [[ -z "$PR_NUMBER" ]]; then
+            PR_RESPONSE="$(gh api --method POST "repos/$REPOSITORY/pulls" \
+              -f title="$TITLE" \
+              -f head="$PROPOSAL_BRANCH" \
+              -f base="$BASE_BRANCH" \
+              -f body="automerge: $AUTOMERGE")"
+            PR_NUMBER="$(jq -r '.number' <<< "$PR_RESPONSE")"
+            PR_NODE="$(jq -r '.node_id' <<< "$PR_RESPONSE")"
+            add_event "$(jq -cn --argjson number "$PR_NUMBER" '{type:"create_pull_request",number:$number}')"
+          else
+            gh api --method PATCH "repos/$REPOSITORY/pulls/$PR_NUMBER" -f title="$TITLE" > /dev/null
+            add_event "$(jq -cn --arg title "$TITLE" '{type:"patch_title",title:$title}')"
+          fi
+
+          CURRENT="$(graphql_pr)"
+          CURRENT_HEAD="$(jq -r '.data.repository.pullRequest.headRefOid' <<< "$CURRENT")"
+          CURRENT_STATE="$(jq -r '.data.repository.pullRequest.mergeStateStatus' <<< "$CURRENT")"
+          if [[ "$CURRENT_HEAD" != "$RESULTING_HEAD" ]]; then
+            printf '%s\n' 'pull request head changed during reconciliation' >&2
+            FINAL_FAILURE=1
+          elif [[ "$AUTOMERGE" == yes ]]; then
+            if [[ "$CURRENT_STATE" == CLEAN ]]; then
+              MERGE_RESPONSE="$(gh api graphql \
+                -F pullRequestId="$PR_NODE" \
+                -F expectedHeadOid="$CURRENT_HEAD" \
+                -F commitHeadline="$TITLE" \
+                -F commitBody="$SIGNOFF" \
+                -f query="mutation(\$pullRequestId:ID!,\$expectedHeadOid:GitObjectID!,\$commitHeadline:String!,\$commitBody:String!){mergePullRequest(input:{pullRequestId:\$pullRequestId,mergeMethod:SQUASH,commitHeadline:\$commitHeadline,commitBody:\$commitBody,expectedHeadOid:\$expectedHeadOid}){pullRequest{id state mergedAt mergedBy{__typename login} mergeCommit{oid}}}}")"
+              PATH_RESULT=merged_directly
+              ENABLE_EXPECTED_HEAD="$CURRENT_HEAD"
+              MUTATION_METHOD=SQUASH
+              MUTATION_HEADLINE="$TITLE"
+              MUTATION_BODY="$SIGNOFF"
+              add_event "$(jq -cn --argjson response "$MERGE_RESPONSE" --arg expectedHeadOid "$CURRENT_HEAD" '{type:"merge_directly",expectedHeadOid:$expectedHeadOid,response:$response}')"
+            else
+              ENABLE_RESPONSE=''
+              if ENABLE_RESPONSE="$(gh api graphql \
+                -F pullRequestId="$PR_NODE" \
+                -F expectedHeadOid="$CURRENT_HEAD" \
+                -F commitHeadline="$TITLE" \
+                -F commitBody="$SIGNOFF" \
+                -f query="mutation(\$pullRequestId:ID!,\$expectedHeadOid:GitObjectID!,\$commitHeadline:String!,\$commitBody:String!){enablePullRequestAutoMerge(input:{pullRequestId:\$pullRequestId,mergeMethod:SQUASH,commitHeadline:\$commitHeadline,commitBody:\$commitBody,expectedHeadOid:\$expectedHeadOid}){pullRequest{id headRefOid autoMergeRequest{mergeMethod commitHeadline commitBody enabledBy{__typename login}}}}}")"; then
+                PATH_RESULT=enabled
+                ENABLE_EXPECTED_HEAD="$CURRENT_HEAD"
+                MUTATION_METHOD="$(jq -r '.data.enablePullRequestAutoMerge.pullRequest.autoMergeRequest.mergeMethod // ""' <<< "$ENABLE_RESPONSE")"
+                MUTATION_HEADLINE="$(jq -r '.data.enablePullRequestAutoMerge.pullRequest.autoMergeRequest.commitHeadline // ""' <<< "$ENABLE_RESPONSE")"
+                MUTATION_BODY="$(jq -r '.data.enablePullRequestAutoMerge.pullRequest.autoMergeRequest.commitBody // ""' <<< "$ENABLE_RESPONSE")"
+                ENABLED_BY_TYPE="$(jq -r '.data.enablePullRequestAutoMerge.pullRequest.autoMergeRequest.enabledBy.__typename // ""' <<< "$ENABLE_RESPONSE")"
+                ENABLED_BY_LOGIN="$(jq -r '.data.enablePullRequestAutoMerge.pullRequest.autoMergeRequest.enabledBy.login // ""' <<< "$ENABLE_RESPONSE")"
+                add_event "$(jq -cn --arg expectedHeadOid "$CURRENT_HEAD" --argjson response "$ENABLE_RESPONSE" '{type:"enable_auto_merge",expectedHeadOid:$expectedHeadOid,response:$response}')"
+              else
+                ENABLE_ERROR="$ENABLE_RESPONSE"
+                CURRENT="$(graphql_pr)"
+                CURRENT_HEAD="$(jq -r '.data.repository.pullRequest.headRefOid' <<< "$CURRENT")"
+                CURRENT_STATE="$(jq -r '.data.repository.pullRequest.mergeStateStatus' <<< "$CURRENT")"
+                add_event "$(jq -cn --arg error "$ENABLE_ERROR" --argjson read "$CURRENT" '{type:"enable_auto_merge_failed",error:$error,read:$read}')"
+                if [[ "$CURRENT_HEAD" == "$RESULTING_HEAD" && "$CURRENT_STATE" == CLEAN ]]; then
+                  MERGE_RESPONSE="$(gh api graphql \
+                    -F pullRequestId="$PR_NODE" \
+                    -F expectedHeadOid="$CURRENT_HEAD" \
+                    -F commitHeadline="$TITLE" \
+                    -F commitBody="$SIGNOFF" \
+                    -f query="mutation(\$pullRequestId:ID!,\$expectedHeadOid:GitObjectID!,\$commitHeadline:String!,\$commitBody:String!){mergePullRequest(input:{pullRequestId:\$pullRequestId,mergeMethod:SQUASH,commitHeadline:\$commitHeadline,commitBody:\$commitBody,expectedHeadOid:\$expectedHeadOid}){pullRequest{id state mergedAt mergedBy{__typename login} mergeCommit{oid}}}}")"
+                  PATH_RESULT=merged_directly
+                  ENABLE_EXPECTED_HEAD="$CURRENT_HEAD"
+                  MUTATION_METHOD=SQUASH
+                  MUTATION_HEADLINE="$TITLE"
+                  MUTATION_BODY="$SIGNOFF"
+                  add_event "$(jq -cn --arg expectedHeadOid "$CURRENT_HEAD" --argjson response "$MERGE_RESPONSE" '{type:"merge_directly_after_enable_failure",expectedHeadOid:$expectedHeadOid,response:$response}')"
+                else
+                  FINAL_FAILURE=1
+                fi
+              fi
+            fi
+          fi
+
+          jq -cn \
+            --argjson pullRequestNumber "$PR_NUMBER" \
+            --arg previousHead "$PREVIOUS_HEAD" \
+            --arg leaseSha "$LEASE_SHA" \
+            --arg resultingHead "$RESULTING_HEAD" \
+            --arg path "$PATH_RESULT" \
+            --arg mergeMethod "$MUTATION_METHOD" \
+            --arg commitHeadline "$MUTATION_HEADLINE" \
+            --arg commitBody "$MUTATION_BODY" \
+            --arg expectedHeadOid "$ENABLE_EXPECTED_HEAD" \
+            --arg enabledByType "$ENABLED_BY_TYPE" \
+            --arg enabledByLogin "$ENABLED_BY_LOGIN" \
+            --argjson events "$EVENTS" \
+            '{pullRequestNumber:$pullRequestNumber,previousHead:$previousHead,leaseSha:$leaseSha,resultingHead:$resultingHead,path:$path,mergeMethod:(if $mergeMethod=="" then null else $mergeMethod end),commitHeadline:$commitHeadline,commitBody:$commitBody,expectedHeadOid:(if $expectedHeadOid=="" then null else $expectedHeadOid end),enabledBy:(if $path=="enabled" then {__typename:$enabledByType,login:$enabledByLogin} else null end),events:$events}' \
+            | sed 's/^/RECORD /'
+          exit "$FINAL_FAILURE"
