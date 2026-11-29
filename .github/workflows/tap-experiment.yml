@@ -245,11 +245,13 @@ jobs:
 
           REMOTE_SHA="$(git_with_token ls-remote --heads origin "refs/heads/$PROPOSAL_BRANCH" | awk 'NR == 1 {print $1}')"
           PREVIOUS_HEAD="$REMOTE_SHA"
+          add_event "$(jq -cn --arg ref "refs/heads/$PROPOSAL_BRANCH" --arg sha "$REMOTE_SHA" '{type:"observe_ref",ref:$ref,sha:$sha}')"
           LEASE_SHA="$REMOTE_SHA"
           IDENTICAL=false
           if [[ -n "$REMOTE_SHA" ]]; then
             git_with_token fetch --no-tags origin "refs/heads/$PROPOSAL_BRANCH"
             FETCHED_SHA="$(git rev-parse FETCH_HEAD)"
+            add_event "$(jq -cn --arg sha "$FETCHED_SHA" '{type:"fetch_ref",sha:$sha}')"
             if [[ "$FETCHED_SHA" != "$REMOTE_SHA" ]]; then
               printf '%s\n' 'proposal ref changed between observation and fetch' >&2
               exit 1
@@ -270,6 +272,7 @@ jobs:
           fi
 
           PR_RESPONSE="$(gh api "repos/$REPOSITORY/pulls?state=open&head=$OWNER:$PROPOSAL_BRANCH&base=$BASE_BRANCH")"
+          add_event "$(jq -cn --argjson read "$PR_RESPONSE" '{type:"list_pull_requests",read:$read}')"
           if ! jq -e 'type == "array"' <<< "$PR_RESPONSE" > /dev/null; then
             printf '%s\n' 'open pull request list readback was not an array' >&2
             exit 1
@@ -412,6 +415,11 @@ jobs:
                 fi
                 FAILED_AUTO_MERGE="$(jq -c '.data.repository.pullRequest.autoMergeRequest' <<< "$FAILED_READ")"
                 if [[ "$FAILED_AUTO_MERGE" != null ]]; then
+                  if [[ "$FAILED_HEAD" != "$RESULTING_HEAD" ]]; then
+                    printf '%s\n' 'pull request head differs from the failed push observation' >&2
+                    emit_record
+                    exit 1
+                  fi
                   FAILED_DISABLE="$(gh api graphql \
                     -F pullRequestId="$PR_NODE" \
                     -f query="mutation(\$pullRequestId:ID!){disablePullRequestAutoMerge(input:{pullRequestId:\$pullRequestId}){pullRequest{id autoMergeRequest{enabledAt}}}}")"
@@ -453,6 +461,7 @@ jobs:
               -f head="$PROPOSAL_BRANCH" \
               -f base="$BASE_BRANCH" \
               -f body="automerge: $AUTOMERGE")"
+            add_event "$(jq -cn --argjson response "$PR_RESPONSE" '{type:"create_response",response:$response}')"
             PR_NUMBER="$(jq -r '.number' <<< "$PR_RESPONSE")"
             PR_NODE="$(jq -r '.node_id' <<< "$PR_RESPONSE")"
             PR_HEAD="$(jq -r '.head.sha // ""' <<< "$PR_RESPONSE")"
