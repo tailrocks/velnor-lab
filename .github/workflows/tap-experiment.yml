@@ -84,14 +84,6 @@ jobs:
           readonly OWNER=tailrocks
           readonly BASE_BRANCH=tap-experiment
           readonly TITLE="experiment $CASE $PAYLOAD"
-          AUTH_HEADER="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
-          COMMIT_IDENTITY="$(gh api users/tailrocks-lab-tap-bot%5Bbot%5D)"
-          jq -e '.login == "tailrocks-lab-tap-bot[bot]" and .id == 362544673 and .node_id == "BOT_kgDOFZv-IQ" and .type == "Bot"' <<< "$COMMIT_IDENTITY" > /dev/null
-          BOT_LOGIN="$(jq -r '.login' <<< "$COMMIT_IDENTITY")"
-          BOT_ID="$(jq -r '.id' <<< "$COMMIT_IDENTITY")"
-          BOT_EMAIL="$BOT_ID+$BOT_LOGIN@users.noreply.github.com"
-          SIGNOFF="Signed-off-by: $BOT_LOGIN <$BOT_EMAIL>"
-          readonly AUTH_HEADER COMMIT_IDENTITY BOT_LOGIN BOT_ID BOT_EMAIL SIGNOFF
           readonly BOT_GRAPHQL_LOGIN=tailrocks-lab-tap-bot
 
           git_with_token() {
@@ -101,28 +93,32 @@ jobs:
               git "$@"
           }
 
-          remote_head() {
-            local ref="$1" rows status=0
+          remote_head() (
+            local ref="$1" rows row row_sha row_ref sha=''
+            local LC_ALL=C
             rows="$(mktemp "$RUNNER_TEMP/tap-ls-remote.XXXXXX")" || return 1
-            if ! git_with_token ls-remote --heads origin "$ref" > "$rows"; then
-              rm -f "$rows"
+            trap 'rm -f "$rows"' EXIT
+            git_with_token ls-remote --heads origin "$ref" > "$rows" || return 1
+            if IFS= read -r -d '' row < "$rows"; then
               return 1
             fi
-            if [[ -s "$rows" && "$(tail -c 1 "$rows" | od -An -tu1 | tr -d '[:space:]')" != 10 ]]; then
-              rm -f "$rows"
-              return 1
+            while IFS= read -r row; do
+              row_sha="${row%%$'\t'*}"
+              row_ref="${row#*$'\t'}"
+              if [[ "$row" != *$'\t'* || ! "$row_sha" =~ ^[0-9a-f]{40}$ || "$row_ref" != refs/heads/* ]] ||
+                ! git check-ref-format "$row_ref"; then
+                return 1
+              fi
+              if [[ "$row_ref" == "$ref" ]]; then
+                [[ -z "$sha" ]] || return 1
+                sha="$row_sha"
+              fi
+            done < "$rows"
+            [[ -z "$row" ]] || return 1
+            if [[ -n "$sha" ]]; then
+              printf '%s\n' "$sha"
             fi
-            awk -F '\t' -v ref="$ref" '
-              NF != 2 || length($1) != 40 || $1 !~ /^[0-9a-f]+$/ || $2 !~ /^refs\/heads\/[^[:space:]]+$/ { invalid=1; next }
-              $2 == ref { ++count; sha=$1 }
-              END {
-                if (invalid || count > 1) exit 1
-                if (count == 1) print sha
-              }
-            ' "$rows" || status=$?
-            rm -f "$rows"
-            return "$status"
-          }
+          )
 
           graphql_pr() {
             gh api graphql \
@@ -131,11 +127,11 @@ jobs:
           }
 
           require_pr_state() {
-            local read="$1" head="$2" title_json="$3" body_json="$4" request_json="${5:-any}" state="${6:-OPEN}" status_policy="${7:-determinate}"
+            local read="$1" head="$2" title_json="$3" body_json="$4" request_json="${5:-any}" state="${6:-OPEN}"
             add_event "$(jq -cn --argjson read "$read" '{type:"guard_pr_read",read:$read}')"
             if ! jq -e --arg id "$PR_NODE" --argjson number "$PR_NUMBER" --arg branch "$PROPOSAL_BRANCH" \
               --arg head "$head" --arg state "$state" --argjson title "$title_json" --argjson body "$body_json" \
-              --arg request "$request_json" --arg status_policy "$status_policy" '
+              --arg request "$request_json" '
               .data.repository.pullRequest as $pr |
               ($pr | type == "object") and
               ($pr.id == $id) and ($pr.number == $number) and
@@ -145,7 +141,7 @@ jobs:
               ($pr.state == $state) and
               ($pr.title == $title) and
               ($pr.body | type == "string") and
-              ($state == "MERGED" or ($pr.body == $body and ($status_policy == "confirmed" or $pr.mergeStateStatus != "UNKNOWN"))) and
+              ($state == "MERGED" or $pr.body == $body) and
               ($pr | has("autoMergeRequest")) and
               (($pr.autoMergeRequest == null) or
                 (($pr.autoMergeRequest | type == "object") and
@@ -191,7 +187,9 @@ jobs:
           }
 
           add_event() {
-            EVENTS="$(jq -cn --argjson events "$EVENTS" --argjson event "$1" '$events + [$event]')"
+            local updated
+            updated="$(jq -cn --argjson events "$EVENTS" --argjson event "$1" '$events + [$event]')" || return 1
+            EVENTS="$updated"
           }
 
           emit_record() {
@@ -215,15 +213,10 @@ jobs:
               | sed 's/^/RECORD /'
           }
 
-          git_with_token fetch --no-tags origin "refs/heads/$BASE_BRANCH"
-          BASE_SHA="$(git rev-parse FETCH_HEAD)"
           EVENTS='[]'
           PR_NUMBER=''
           PR_NODE=''
           OLD_TITLE_JSON=''
-          TITLE_JSON="$(jq -cn --arg title "$TITLE" '$title')"
-          BODY_LINE="automerge: $AUTOMERGE"
-          NEW_BODY_JSON="$(jq -cn --arg body "$BODY_LINE" '$body')"
           PREVIOUS_HEAD=''
           LEASE_SHA=''
           ATTEMPTED_SHA=''
@@ -239,6 +232,21 @@ jobs:
           FINAL_FAILURE=0
           RECORD_EMITTED=false
           trap 'status=$?; if (( status != 0 )); then emit_record; fi' EXIT
+
+          AUTH_HEADER="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+          COMMIT_IDENTITY="$(gh api users/tailrocks-lab-tap-bot%5Bbot%5D)"
+          jq -e '.login == "tailrocks-lab-tap-bot[bot]" and .id == 362544673 and .node_id == "BOT_kgDOFZv-IQ" and .type == "Bot"' <<< "$COMMIT_IDENTITY" > /dev/null
+          BOT_LOGIN="$(jq -r '.login' <<< "$COMMIT_IDENTITY")"
+          BOT_ID="$(jq -r '.id' <<< "$COMMIT_IDENTITY")"
+          BOT_EMAIL="$BOT_ID+$BOT_LOGIN@users.noreply.github.com"
+          SIGNOFF="Signed-off-by: $BOT_LOGIN <$BOT_EMAIL>"
+          readonly AUTH_HEADER COMMIT_IDENTITY BOT_LOGIN BOT_ID BOT_EMAIL SIGNOFF
+
+          git_with_token fetch --no-tags origin "refs/heads/$BASE_BRANCH"
+          BASE_SHA="$(git rev-parse FETCH_HEAD)"
+          TITLE_JSON="$(jq -cn --arg title "$TITLE" '$title')"
+          BODY_LINE="automerge: $AUTOMERGE"
+          NEW_BODY_JSON="$(jq -cn --arg body "$BODY_LINE" '$body')"
 
           if [[ "$CASE" == direct-control ]]; then
             git checkout --detach "$BASE_SHA"
@@ -525,6 +533,10 @@ jobs:
           fi
           if [[ "$MATCHING_AUTO_MERGE" == false && "$AUTOMERGE" == yes ]]; then
             CURRENT_STATE="$(jq -r '.data.repository.pullRequest.mergeStateStatus' <<< "$CURRENT")"
+            if [[ "$CURRENT_STATE" == UNKNOWN ]]; then
+              printf '%s\n' 'pull request merge status is not yet determinate' >&2
+              exit 1
+            fi
             if [[ "$CURRENT_STATE" == CLEAN ]]; then
               MERGE_RESPONSE="$(gh api graphql \
                 -F pullRequestId="$PR_NODE" \
@@ -569,13 +581,22 @@ jobs:
                   exit 1
                 fi
                 add_event "$(jq -cn --arg expectedHeadOid "$EXPECTED_HEAD" --argjson response "$ENABLE_RESPONSE" '{type:"enable_auto_merge",expectedHeadOid:$expectedHeadOid,response:$response}')"
-                CONFIRM_READ="$(graphql_pr)"
-                add_event "$(jq -cn --argjson read "$CONFIRM_READ" '{type:"read_after_enable",read:$read}')"
-                CONFIRM_STATE="$(jq -r '.data.repository.pullRequest.state // ""' <<< "$CONFIRM_READ")"
+                CONFIRM_READ_RC=0
+                CONFIRM_READ="$(graphql_pr)" || CONFIRM_READ_RC=$?
+                CONFIRM_EVENT="$(jq -Rsc --argjson exitCode "$CONFIRM_READ_RC" '
+                  (try (fromjson | {read:.,malformed:false}) catch {read:null,malformed:true}) +
+                  {type:"read_after_enable",exitCode:$exitCode}
+                ' <<< "$CONFIRM_READ")"
+                add_event "$CONFIRM_EVENT"
+                if (( CONFIRM_READ_RC != 0 )) || ! jq -e '.malformed == false and (.read | type == "object" and (.errors // []) == [])' <<< "$CONFIRM_EVENT" > /dev/null; then
+                  printf '%s\n' 'auto-merge readback failed or was malformed' >&2
+                  exit 1
+                fi
+                CONFIRM_STATE="$(jq -r 'try (.data.repository.pullRequest.state // "") catch ""' <<< "$CONFIRM_READ")"
                 case "$CONFIRM_STATE" in
                   OPEN)
                     ENABLED_REQUEST="$(jq -c '.data.enablePullRequestAutoMerge.pullRequest.autoMergeRequest' <<< "$ENABLE_RESPONSE")"
-                    require_pr_state "$CONFIRM_READ" "$EXPECTED_HEAD" "$TITLE_JSON" "$NEW_BODY_JSON" "$ENABLED_REQUEST" OPEN confirmed
+                    require_pr_state "$CONFIRM_READ" "$EXPECTED_HEAD" "$TITLE_JSON" "$NEW_BODY_JSON" "$ENABLED_REQUEST"
                     ;;
                   MERGED)
                     require_pr_state "$CONFIRM_READ" "$EXPECTED_HEAD" "$TITLE_JSON" "$NEW_BODY_JSON" any MERGED
