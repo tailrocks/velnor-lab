@@ -49,13 +49,14 @@ jobs:
             printf '%s\n' 'timed out reading pull request handshake state' >&2
             exit 1
           }
-          if ! jq -e --argjson number "$PR_NUMBER" --arg head "$HEAD_SHA" 'type == "object" and .number == $number and .head.sha == $head and (.body | type == "string")' <<< "$PULL_REQUEST" > /dev/null; then
+          if ! jq -e --argjson number "$PR_NUMBER" --arg head "$HEAD_SHA" '
+            type == "object" and .number == $number and .head.sha == $head and
+            has("body") and (.body == null or (.body | type == "string"))
+          ' <<< "$PULL_REQUEST" > /dev/null; then
             printf '%s\n' 'pull request handshake state is malformed or does not match the event' >&2
             exit 1
           fi
-          BODY="$(jq -r '.body' <<< "$PULL_REQUEST")"
-          FIRST_LINE="${BODY%%$'\n'*}"
-          if [[ "$FIRST_LINE" != 'automerge: yes' ]]; then
+          if ! jq -e '(.body // "" | split("\n") | first) == "automerge: yes"' <<< "$PULL_REQUEST" > /dev/null; then
             exit 0
           fi
           while (( SECONDS < DEADLINE )); do

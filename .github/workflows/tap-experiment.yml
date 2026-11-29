@@ -105,8 +105,15 @@ jobs:
             local ref="$1" rows
             rows="$(git_with_token ls-remote --heads origin "$ref")" || return 1
             awk -v ref="$ref" '
-              $2 == ref { if (NF != 2 || length($1) != 40 || $1 !~ /^[0-9a-f]+$/ || ++count > 1) exit 1; sha=$1 }
-              END { if (count == 1) print sha }
+              $2 == ref {
+                ++count
+                if (length($1) != 40 || $1 !~ /^[0-9a-f]+$/ || $0 != ($1 "\t" ref)) invalid=1
+                sha=$1
+              }
+              END {
+                if (invalid || count > 1) exit 1
+                if (count == 1) print sha
+              }
             ' <<< "$rows"
           }
 
@@ -116,13 +123,12 @@ jobs:
               -f query="query(\$number:Int!){repository(owner:\"tailrocks\",name:\"velnor-lab\"){pullRequest(number:\$number){id number title body state baseRefName headRefName headRefOid mergeStateStatus autoMergeRequest{mergeMethod commitHeadline commitBody enabledBy{__typename login}}}}}"
           }
 
-          require_pr_read() {
-            local read="$1"
-            local expected_head="$2"
-            local expected_state="${3:-OPEN}"
-            local expected_title="${4:-$OLD_TITLE}"
+          require_pr_state() {
+            local read="$1" head="$2" title_json="$3" body_json="$4" request_json="${5:-any}" state="${6:-OPEN}"
             add_event "$(jq -cn --argjson read "$read" '{type:"guard_pr_read",read:$read}')"
-            if ! jq -e --arg id "$PR_NODE" --argjson number "$PR_NUMBER" --arg branch "$PROPOSAL_BRANCH" --arg head "$expected_head" --arg state "$expected_state" --arg title "$expected_title" '
+            if ! jq -e --arg id "$PR_NODE" --argjson number "$PR_NUMBER" --arg branch "$PROPOSAL_BRANCH" \
+              --arg head "$head" --arg state "$state" --argjson title "$title_json" --argjson body "$body_json" \
+              --arg request "$request_json" '
               .data.repository.pullRequest as $pr |
               ($pr | type == "object") and
               ($pr.id == $id) and ($pr.number == $number) and
@@ -130,41 +136,45 @@ jobs:
               ($pr.mergeStateStatus | . == "BEHIND" or . == "BLOCKED" or . == "CLEAN" or . == "DIRTY" or . == "DRAFT" or . == "HAS_HOOKS" or . == "UNKNOWN" or . == "UNSTABLE") and
               ($pr.headRefOid == $head) and ($head | test("^[0-9a-f]{40}$")) and
               ($pr.state == $state) and
-              ($pr.title | type == "string") and
-              ($pr.body | type == "string") and
               ($pr.title == $title) and
+              ($pr.body | type == "string") and
+              ($state == "MERGED" or ($pr.body == $body and $pr.mergeStateStatus != "UNKNOWN")) and
               ($pr | has("autoMergeRequest")) and
               (($pr.autoMergeRequest == null) or
                 (($pr.autoMergeRequest | type == "object") and
                   ($pr.autoMergeRequest.mergeMethod | . == "MERGE" or . == "SQUASH" or . == "REBASE") and
                   ($pr.autoMergeRequest.commitHeadline | type == "string") and
-                  (($pr.autoMergeRequest.commitBody == null) or ($pr.autoMergeRequest.commitBody | type == "string"))))
+                  ($pr.autoMergeRequest | has("commitBody")) and
+                  (($pr.autoMergeRequest.commitBody == null) or ($pr.autoMergeRequest.commitBody | type == "string")))) and
+              ($request == "any" or $pr.autoMergeRequest == ($request | fromjson))
             ' <<< "$read" > /dev/null; then
               printf '%s\n' 'pull request readback was absent, malformed, or bound to a different state' >&2
               return 1
             fi
           }
 
-          require_ready_to_write() {
-            local read="$1" head="$2" title="$3" body="$4"
-            require_pr_read "$read" "$head" OPEN "$title" || return 1
-            if ! jq -e --arg body "$body" '.data.repository.pullRequest | .body == $body and .mergeStateStatus != "UNKNOWN" and has("autoMergeRequest") and .autoMergeRequest == null' <<< "$read" > /dev/null; then
-              printf '%s\n' 'pull request body or auto-merge request changed before write' >&2
-              return 1
-            fi
+          matching_request() {
+            jq -e --arg title "$TITLE" --arg signoff "$SIGNOFF" '
+              .mergeMethod == "SQUASH" and .commitHeadline == $title and .commitBody == $signoff
+            ' <<< "$1" > /dev/null
           }
 
-          require_disable_response() {
-            jq -e --arg id "$PR_NODE" '.data.disablePullRequestAutoMerge.pullRequest | type == "object" and .id == $id and has("autoMergeRequest") and .autoMergeRequest == null' <<< "$1" > /dev/null
+          disable_request() {
+            local type="$1" response
+            response="$(gh api graphql \
+              -F pullRequestId="$PR_NODE" \
+              -f query="mutation(\$pullRequestId:ID!){disablePullRequestAutoMerge(input:{pullRequestId:\$pullRequestId}){pullRequest{id autoMergeRequest{enabledAt}}}}")"
+            add_event "$(jq -cn --arg type "$type" --argjson response "$response" '{type:$type,response:$response}')"
+            jq -e --arg id "$PR_NODE" '.data.disablePullRequestAutoMerge.pullRequest | type == "object" and .id == $id and has("autoMergeRequest") and .autoMergeRequest == null' <<< "$response" > /dev/null
           }
 
           require_rest_pr_read() {
             local read="$1"
             local expected_head="$2"
-            local expected_title="$3"
-            local expected_body="$4"
+            local title_json="$3"
+            local body_json="$4"
             add_event "$(jq -cn --argjson read "$read" '{type:"guard_rest_read",read:$read}')"
-            if ! jq -e --argjson number "$PR_NUMBER" --arg id "$PR_NODE" --arg branch "$PROPOSAL_BRANCH" --arg head "$expected_head" --arg title "$expected_title" --arg body "$expected_body" '
+            if ! jq -e --argjson number "$PR_NUMBER" --arg id "$PR_NODE" --arg branch "$PROPOSAL_BRANCH" --arg head "$expected_head" --argjson title "$title_json" --argjson body "$body_json" '
               type == "object" and .number == $number and .node_id == $id and .state == "open" and
               .base.ref == "tap-experiment" and .head.ref == $branch and .head.sha == $head and .title == $title and .body == $body
             ' <<< "$read" > /dev/null; then
@@ -203,12 +213,10 @@ jobs:
           EVENTS='[]'
           PR_NUMBER=''
           PR_NODE=''
-          PR_BODY=''
-          OLD_TITLE=''
-          FIRST_LINE=''
-          NEW_BODY="automerge: $AUTOMERGE"
-          MATCHING_AUTO_MERGE=false
-          TITLE_PATCH_NEEDED=false
+          OLD_TITLE_JSON=''
+          TITLE_JSON="$(jq -cn --arg title "$TITLE" '$title')"
+          BODY_LINE="automerge: $AUTOMERGE"
+          NEW_BODY_JSON="$(jq -cn --arg body "$BODY_LINE" '$body')"
           PREVIOUS_HEAD=''
           LEASE_SHA=''
           ATTEMPTED_SHA=''
@@ -312,8 +320,6 @@ jobs:
           if (( PR_COUNT == 1 )); then
             PR_NUMBER="$(jq -r '.[0].number' <<< "$PR_RESPONSE")"
             PR_NODE="$(jq -r '.[0].node_id' <<< "$PR_RESPONSE")"
-            PR_BODY="$(jq -r '.[0].body // ""' <<< "$PR_RESPONSE")"
-            OLD_TITLE="$(jq -r '.[0].title' <<< "$PR_RESPONSE")"
             PR_HEAD="$(jq -r '.[0].head.sha // ""' <<< "$PR_RESPONSE")"
             if ! jq -e --argjson number "$PR_NUMBER" --arg node "$PR_NODE" --arg head "$PR_HEAD" --arg branch "$PROPOSAL_BRANCH" '
               length == 1 and (.[0].number | type == "number" and . > 0) and .[0].number == $number and
@@ -329,72 +335,41 @@ jobs:
               printf '%s\n' 'pull request head differs from the observed proposal ref' >&2
               exit 1
             fi
+            OLD_TITLE_JSON="$(jq -c '.[0].title' <<< "$PR_RESPONSE")"
+            PR_BODY_JSON="$(jq -c '.[0].body' <<< "$PR_RESPONSE")"
+            NEW_BODY_JSON="$(jq -c --arg line "$BODY_LINE" '
+              index("\n") as $end | if $end == null then $line else $line + .[$end:] end
+            ' <<< "$PR_BODY_JSON")"
+
             AUTO_REQUEST="$(graphql_pr)"
-            require_pr_read "$AUTO_REQUEST" "$PR_HEAD"
+            require_pr_state "$AUTO_REQUEST" "$PR_HEAD" "$OLD_TITLE_JSON" "$PR_BODY_JSON"
             AUTO_MERGE="$(jq -c '.data.repository.pullRequest.autoMergeRequest' <<< "$AUTO_REQUEST")"
             if [[ "$AUTO_MERGE" != null ]]; then
-              AUTO_METHOD="$(jq -r '.mergeMethod' <<< "$AUTO_MERGE")"
-              AUTO_HEADLINE="$(jq -r '.commitHeadline' <<< "$AUTO_MERGE")"
-              AUTO_BODY="$(jq -r '.commitBody // ""' <<< "$AUTO_MERGE")"
-              PR_FIRST_LINE="${PR_BODY%%$'\n'*}"
-              PRESERVE_CANDIDATE=false
-              if [[ "$IDENTICAL" == true && "$AUTOMERGE" == yes && "$PR_HEAD" == "$REMOTE_SHA" && "$OLD_TITLE" == "$TITLE" && "$PR_FIRST_LINE" == 'automerge: yes' && "$AUTO_METHOD" == SQUASH && "$AUTO_HEADLINE" == "$TITLE" && "$AUTO_BODY" == "$SIGNOFF" ]]; then
-                PRESERVE_CANDIDATE=true
-                LATEST_READ="$(graphql_pr)"
-                require_pr_read "$LATEST_READ" "$PR_HEAD"
+              LATEST_READ="$(graphql_pr)"
+              require_pr_state "$LATEST_READ" "$PR_HEAD" "$OLD_TITLE_JSON" "$PR_BODY_JSON"
+              LATEST_AUTO_MERGE="$(jq -c '.data.repository.pullRequest.autoMergeRequest' <<< "$LATEST_READ")"
+              if [[ "$LATEST_AUTO_MERGE" == null ]]; then
+                add_event '{"type":"disable_auto_merge","outcome":"skipped","reason":"latest read shows no request"}'
+              elif [[ "$IDENTICAL" == true && "$AUTOMERGE" == yes && "$OLD_TITLE_JSON" == "$TITLE_JSON" && "$PR_BODY_JSON" == "$NEW_BODY_JSON" ]] && matching_request "$LATEST_AUTO_MERGE"; then
                 add_event "$(jq -cn --argjson read "$LATEST_READ" '{type:"read_before_preserve",read:$read}')"
-                LATEST_AUTO_MERGE="$(jq -c '.data.repository.pullRequest.autoMergeRequest' <<< "$LATEST_READ")"
-                if [[ "$LATEST_AUTO_MERGE" != null ]]; then
-                  if ! jq -e --arg title "$TITLE" --arg signoff "$SIGNOFF" '
-                    .data.repository.pullRequest.autoMergeRequest as $request |
-                    $request.mergeMethod == "SQUASH" and $request.commitHeadline == $title and ($request.commitBody // "") == $signoff
-                  ' <<< "$LATEST_READ" > /dev/null; then
-                    PRESERVE_CANDIDATE=false
-                  else
-                    add_event '{"type":"disable_auto_merge","outcome":"skipped","reason":"latest matching unchanged request preserved"}'
-                  fi
-                else
-                  PRESERVE_CANDIDATE=false
-                fi
-              fi
-              if [[ "${LATEST_AUTO_MERGE:-$AUTO_MERGE}" != null && "$PRESERVE_CANDIDATE" == false ]]; then
-                WRITE_READ="$(graphql_pr)"
-                require_pr_read "$WRITE_READ" "$PR_HEAD"
-                DISABLE_RESPONSE="$(gh api graphql \
-                  -F pullRequestId="$PR_NODE" \
-                  -f query="mutation(\$pullRequestId:ID!){disablePullRequestAutoMerge(input:{pullRequestId:\$pullRequestId}){pullRequest{id autoMergeRequest{enabledAt}}}}")"
-                add_event "$(jq -cn --argjson response "$DISABLE_RESPONSE" '{type:"disable_auto_merge",response:$response}')"
-                require_disable_response "$DISABLE_RESPONSE"
+                add_event '{"type":"disable_auto_merge","outcome":"skipped","reason":"latest matching unchanged request preserved"}'
+              else
+                disable_request disable_auto_merge
                 DISABLED_READ="$(graphql_pr)"
-                require_pr_read "$DISABLED_READ" "$PR_HEAD"
                 add_event "$(jq -cn --argjson read "$DISABLED_READ" '{type:"read_after_disable",read:$read}')"
-                AUTO_MERGE="$(jq -c '.data.repository.pullRequest.autoMergeRequest' <<< "$DISABLED_READ")"
-                if [[ "$AUTO_MERGE" != null ]]; then
-                  printf '%s\n' 'auto-merge remained enabled after disable mutation' >&2
-                  emit_record
-                  exit 1
-                fi
+                require_pr_state "$DISABLED_READ" "$PR_HEAD" "$OLD_TITLE_JSON" "$PR_BODY_JSON" null
               fi
             else
               add_event '{"type":"disable_auto_merge","outcome":"skipped","reason":"no existing request"}'
             fi
 
-            FIRST_LINE="${PR_BODY%%$'\n'*}"
-            if [[ "$PR_BODY" == *$'\n'* ]]; then
-              REMAINDER="${PR_BODY#*$'\n'}"
-            else
-              REMAINDER=''
-            fi
-            NEW_BODY="automerge: $AUTOMERGE"
-            if [[ -n "$REMAINDER" ]]; then
-              NEW_BODY+=$'\n'"$REMAINDER"
-            fi
-            if [[ "$FIRST_LINE" != "automerge: $AUTOMERGE" ]]; then
+            if [[ "$PR_BODY_JSON" != "$NEW_BODY_JSON" ]]; then
               WRITE_READ="$(graphql_pr)"
-              require_pr_read "$WRITE_READ" "$PR_HEAD"
-              gh api --method PATCH "repos/$REPOSITORY/pulls/$PR_NUMBER" -f body="$NEW_BODY" > /dev/null
+              require_pr_state "$WRITE_READ" "$PR_HEAD" "$OLD_TITLE_JSON" "$PR_BODY_JSON" null
+              gh api --method PATCH "repos/$REPOSITORY/pulls/$PR_NUMBER" --input - \
+                -H 'Content-Type: application/json' <<< "{\"body\":$NEW_BODY_JSON}" > /dev/null
               BODY_READ="$(gh api "repos/$REPOSITORY/pulls/$PR_NUMBER")"
-              require_rest_pr_read "$BODY_READ" "$PR_HEAD" "$OLD_TITLE" "$NEW_BODY"
+              require_rest_pr_read "$BODY_READ" "$PR_HEAD" "$OLD_TITLE_JSON" "$NEW_BODY_JSON"
               add_event '{"type":"patch_body","outcome":"updated"}'
             else
               add_event '{"type":"patch_body","outcome":"skipped","reason":"already reconciled"}'
@@ -417,7 +392,7 @@ jobs:
             EXPECTED_HEAD="$ATTEMPTED_SHA"
             if [[ -n "$PR_NUMBER" ]]; then
               WRITE_READ="$(graphql_pr)"
-              require_ready_to_write "$WRITE_READ" "$PR_HEAD" "$OLD_TITLE" "$NEW_BODY"
+              require_pr_state "$WRITE_READ" "$PR_HEAD" "$OLD_TITLE_JSON" "$NEW_BODY_JSON" null
             fi
             PUSH_RC=0
             if [[ -n "$REMOTE_SHA" ]]; then
@@ -435,42 +410,36 @@ jobs:
             fi
             add_event "$(jq -cn --arg attemptedSha "$ATTEMPTED_SHA" --argjson exitCode "$PUSH_RC" '{type:"push",attemptedSha:$attemptedSha,exitCode:$exitCode}')"
             REF_READ_FAILED=false
-            RESULTING_HEAD="$(remote_head "refs/heads/$PROPOSAL_BRANCH")" || REF_READ_FAILED=true
-            EVENTS="$(jq -c --arg head "$RESULTING_HEAD" '.[-1].resultingHead = $head' <<< "$EVENTS")"
+            if ! RESULTING_HEAD="$(remote_head "refs/heads/$PROPOSAL_BRANCH")"; then
+              REF_READ_FAILED=true
+              RESULTING_HEAD=''
+            fi
             add_event "$(jq -cn --arg resultingHead "$RESULTING_HEAD" --argjson failed "$REF_READ_FAILED" '{type:"read_after_push",resultingHead:$resultingHead,failed:$failed}')"
             if (( PUSH_RC != 0 )); then
-              FINAL_FAILURE=1
               if [[ -n "$PR_NUMBER" ]]; then
-                FAILED_READ="$(graphql_pr)"
-                FAILED_HEAD="$(jq -r '.data.repository.pullRequest.headRefOid // ""' <<< "$FAILED_READ")"
-                add_event "$(jq -cn --argjson read "$FAILED_READ" '{type:"read_after_failed_lease",read:$read}')"
-                if ! require_pr_read "$FAILED_READ" "$FAILED_HEAD"; then
-                  emit_record
+                if FAILED_READ="$(graphql_pr)"; then
+                  add_event "$(jq -cn --argjson read "$FAILED_READ" --argjson oldTitle "$OLD_TITLE_JSON" '
+                    (try $read.data.repository.pullRequest.title catch null) as $title |
+                    {type:"read_after_failed_lease",exitCode:0,titleUnchanged:($oldTitle==$title),title:$title,read:$read}
+                  ')"
+                else
+                  READ_RC=$?
+                  add_event "$(jq -cn --argjson exitCode "$READ_RC" '{type:"read_after_failed_lease",exitCode:$exitCode}')"
                   exit 1
                 fi
+                if [[ "$REF_READ_FAILED" == true || -z "$RESULTING_HEAD" ]]; then
+                  printf '%s\n' 'could not verify the proposal ref after rejected push' >&2
+                  exit 1
+                fi
+                require_pr_state "$FAILED_READ" "$RESULTING_HEAD" "$OLD_TITLE_JSON" "$NEW_BODY_JSON"
                 FAILED_AUTO_MERGE="$(jq -c '.data.repository.pullRequest.autoMergeRequest' <<< "$FAILED_READ")"
                 if [[ "$FAILED_AUTO_MERGE" != null ]]; then
-                  if [[ "$FAILED_HEAD" != "$RESULTING_HEAD" ]]; then
-                    printf '%s\n' 'pull request head differs from the failed push observation' >&2
-                    emit_record
-                    exit 1
-                  fi
-                  FAILED_DISABLE="$(gh api graphql \
-                    -F pullRequestId="$PR_NODE" \
-                    -f query="mutation(\$pullRequestId:ID!){disablePullRequestAutoMerge(input:{pullRequestId:\$pullRequestId}){pullRequest{id autoMergeRequest{enabledAt}}}}")"
-                  add_event "$(jq -cn --argjson response "$FAILED_DISABLE" '{type:"disable_after_failed_lease",response:$response}')"
-                  require_disable_response "$FAILED_DISABLE" || { emit_record; exit 1; }
+                  disable_request disable_after_failed_lease
                   FAILED_READ="$(graphql_pr)"
-                  require_pr_read "$FAILED_READ" "$FAILED_HEAD" || { emit_record; exit 1; }
-                fi
-                FAILED_TITLE="$(jq -r '.data.repository.pullRequest.title' <<< "$FAILED_READ")"
-                FAILED_AUTO_MERGE="$(jq -c '.data.repository.pullRequest.autoMergeRequest' <<< "$FAILED_READ")"
-                add_event "$(jq -cn --arg oldTitle "$OLD_TITLE" --arg title "$FAILED_TITLE" --argjson read "$FAILED_READ" '{type:"read_after_failed_lease",titleUnchanged:($oldTitle==$title),title:$title,read:$read}')"
-                if [[ "$FAILED_TITLE" != "$OLD_TITLE" || "$FAILED_AUTO_MERGE" != null ]]; then
-                  FINAL_FAILURE=1
+                  add_event "$(jq -cn --argjson read "$FAILED_READ" '{type:"read_after_failed_lease_disable",read:$read}')"
+                  require_pr_state "$FAILED_READ" "$RESULTING_HEAD" "$OLD_TITLE_JSON" "$NEW_BODY_JSON" null
                 fi
               fi
-              emit_record
               exit 1
             fi
             if [[ "$REF_READ_FAILED" == true ]]; then
@@ -504,8 +473,7 @@ jobs:
             add_event "$(jq -cn --argjson response "$PR_RESPONSE" '{type:"create_response",response:$response}')"
             PR_NUMBER="$(jq -r '.number' <<< "$PR_RESPONSE")"
             PR_NODE="$(jq -r '.node_id' <<< "$PR_RESPONSE")"
-            PR_HEAD="$(jq -r '.head.sha // ""' <<< "$PR_RESPONSE")"
-            if ! jq -e --argjson number "$PR_NUMBER" --arg node "$PR_NODE" --arg head "$EXPECTED_HEAD" --arg branch "$PROPOSAL_BRANCH" --arg title "$TITLE" --arg body "$NEW_BODY" '
+            if ! jq -e --argjson number "$PR_NUMBER" --arg node "$PR_NODE" --arg head "$EXPECTED_HEAD" --arg branch "$PROPOSAL_BRANCH" --argjson title "$TITLE_JSON" --argjson body "$NEW_BODY_JSON" '
               type == "object" and (.number | type == "number" and . > 0) and .number == $number and
               (.node_id | type == "string" and length > 0) and .node_id == $node and .state == "open" and
               .head.ref == $branch and .base.ref == "tap-experiment" and .head.sha == $head and
@@ -514,71 +482,41 @@ jobs:
               printf '%s\n' 'pull request creation did not confirm the authored head' >&2
               exit 1
             fi
-            OLD_TITLE="$TITLE"
+            OLD_TITLE_JSON="$TITLE_JSON"
             add_event "$(jq -cn --argjson number "$PR_NUMBER" '{type:"create_pull_request",number:$number}')"
-          else
-            if [[ "$OLD_TITLE" != "$TITLE" ]]; then
-              TITLE_PATCH_NEEDED=true
-            else
-              add_event '{"type":"patch_title","outcome":"skipped","reason":"already reconciled"}'
-            fi
+          elif [[ "$OLD_TITLE_JSON" == "$TITLE_JSON" ]]; then
+            add_event '{"type":"patch_title","outcome":"skipped","reason":"already reconciled"}'
           fi
 
           CURRENT="$(graphql_pr)"
-          require_pr_read "$CURRENT" "$EXPECTED_HEAD"
-          if [[ "$(jq -r '.data.repository.pullRequest.mergeStateStatus' <<< "$CURRENT")" == UNKNOWN ]]; then
-            printf '%s\n' 'pull request merge state is unknown' >&2
-            exit 1
-          fi
-          CURRENT_HEAD="$(jq -r '.data.repository.pullRequest.headRefOid' <<< "$CURRENT")"
-          CURRENT_STATE="$(jq -r '.data.repository.pullRequest.mergeStateStatus' <<< "$CURRENT")"
+          require_pr_state "$CURRENT" "$EXPECTED_HEAD" "$OLD_TITLE_JSON" "$NEW_BODY_JSON"
           MATCHING_AUTO_MERGE=false
           CURRENT_AUTO_MERGE="$(jq -c '.data.repository.pullRequest.autoMergeRequest' <<< "$CURRENT")"
-          if [[ "$IDENTICAL" == true && "$AUTOMERGE" == yes && "$PR_HEAD" == "$EXPECTED_HEAD" && "$OLD_TITLE" == "$TITLE" && "$FIRST_LINE" == 'automerge: yes' && "$CURRENT_AUTO_MERGE" != null ]] && jq -e --arg body "$NEW_BODY" '.data.repository.pullRequest.body == $body' <<< "$CURRENT" > /dev/null; then
-            if jq -e --arg title "$TITLE" --arg signoff "$SIGNOFF" '
-              .data.repository.pullRequest.autoMergeRequest as $request |
-              $request.mergeMethod == "SQUASH" and $request.commitHeadline == $title and ($request.commitBody // "") == $signoff
-            ' <<< "$CURRENT" > /dev/null; then
+          if [[ "$CURRENT_AUTO_MERGE" != null ]]; then
+            if [[ "$IDENTICAL" == true && "$AUTOMERGE" == yes && "$OLD_TITLE_JSON" == "$TITLE_JSON" ]] && matching_request "$CURRENT_AUTO_MERGE"; then
               MATCHING_AUTO_MERGE=true
+            else
+              disable_request disable_auto_merge_before_final_decision
+              CURRENT="$(graphql_pr)"
+              require_pr_state "$CURRENT" "$EXPECTED_HEAD" "$OLD_TITLE_JSON" "$NEW_BODY_JSON" null
             fi
           fi
-          if [[ "$CURRENT_AUTO_MERGE" != null && "$MATCHING_AUTO_MERGE" == false ]]; then
+          if [[ "$OLD_TITLE_JSON" != "$TITLE_JSON" ]]; then
             WRITE_READ="$(graphql_pr)"
-            require_pr_read "$WRITE_READ" "$EXPECTED_HEAD"
-            DISABLE_CURRENT="$(gh api graphql \
-              -F pullRequestId="$PR_NODE" \
-              -f query="mutation(\$pullRequestId:ID!){disablePullRequestAutoMerge(input:{pullRequestId:\$pullRequestId}){pullRequest{id autoMergeRequest{enabledAt}}}}")"
-            add_event "$(jq -cn --argjson response "$DISABLE_CURRENT" '{type:"disable_auto_merge_before_final_decision",response:$response}')"
-            require_disable_response "$DISABLE_CURRENT"
-            CURRENT="$(graphql_pr)"
-            require_pr_read "$CURRENT" "$EXPECTED_HEAD"
-            if [[ "$(jq -c '.data.repository.pullRequest.autoMergeRequest' <<< "$CURRENT")" != null ]]; then
-              printf '%s\n' 'auto-merge remained enabled after final reconciliation disable' >&2
-              emit_record
-              exit 1
-            fi
-            CURRENT_STATE="$(jq -r '.data.repository.pullRequest.mergeStateStatus' <<< "$CURRENT")"
+            require_pr_state "$WRITE_READ" "$EXPECTED_HEAD" "$OLD_TITLE_JSON" "$NEW_BODY_JSON" null
+            gh api --method PATCH "repos/$REPOSITORY/pulls/$PR_NUMBER" -f title="$TITLE" > /dev/null
+            TITLE_READ="$(gh api "repos/$REPOSITORY/pulls/$PR_NUMBER")"
+            require_rest_pr_read "$TITLE_READ" "$EXPECTED_HEAD" "$TITLE_JSON" "$NEW_BODY_JSON"
+            add_event "$(jq -cn --arg title "$TITLE" '{type:"patch_title",outcome:"updated",title:$title}')"
           fi
-          if [[ "$RESULTING_HEAD" != "$EXPECTED_HEAD" || "$CURRENT_HEAD" != "$EXPECTED_HEAD" ]]; then
-            printf '%s\n' 'pull request head changed during reconciliation' >&2
-            FINAL_FAILURE=1
-          else
-            if [[ "$TITLE_PATCH_NEEDED" == true ]]; then
-              WRITE_READ="$(graphql_pr)"
-              require_pr_read "$WRITE_READ" "$EXPECTED_HEAD"
-              gh api --method PATCH "repos/$REPOSITORY/pulls/$PR_NUMBER" -f title="$TITLE" > /dev/null
-              TITLE_READ="$(gh api "repos/$REPOSITORY/pulls/$PR_NUMBER")"
-              require_rest_pr_read "$TITLE_READ" "$EXPECTED_HEAD" "$TITLE" "$NEW_BODY"
-              add_event "$(jq -cn --arg title "$TITLE" '{type:"patch_title",outcome:"updated",title:$title}')"
-            fi
-          fi
-          if (( FINAL_FAILURE == 0 )) && [[ "$MATCHING_AUTO_MERGE" == true ]]; then
-            PATH_RESULT=none
+          if [[ "$MATCHING_AUTO_MERGE" == true ]]; then
             add_event '{"type":"auto_merge","outcome":"skipped","reason":"matching unchanged request preserved"}'
-          elif (( FINAL_FAILURE == 0 )) && [[ "$AUTOMERGE" == yes ]]; then
-            WRITE_READ="$(graphql_pr)"
-            require_ready_to_write "$WRITE_READ" "$EXPECTED_HEAD" "$TITLE" "$NEW_BODY"
-            CURRENT_STATE="$(jq -r '.data.repository.pullRequest.mergeStateStatus' <<< "$WRITE_READ")"
+          else
+            CURRENT="$(graphql_pr)"
+            require_pr_state "$CURRENT" "$EXPECTED_HEAD" "$TITLE_JSON" "$NEW_BODY_JSON" null
+          fi
+          if [[ "$MATCHING_AUTO_MERGE" == false && "$AUTOMERGE" == yes ]]; then
+            CURRENT_STATE="$(jq -r '.data.repository.pullRequest.mergeStateStatus' <<< "$CURRENT")"
             if [[ "$CURRENT_STATE" == CLEAN ]]; then
               MERGE_RESPONSE="$(gh api graphql \
                 -F pullRequestId="$PR_NODE" \
@@ -598,7 +536,7 @@ jobs:
               MUTATION_METHOD=SQUASH
               MUTATION_HEADLINE="$TITLE"
               MUTATION_BODY="$SIGNOFF"
-              add_event "$(jq -cn --argjson response "$MERGE_RESPONSE" --arg expectedHeadOid "$CURRENT_HEAD" '{type:"merge_directly",expectedHeadOid:$expectedHeadOid,response:$response}')"
+              add_event "$(jq -cn --argjson response "$MERGE_RESPONSE" --arg expectedHeadOid "$EXPECTED_HEAD" '{type:"merge_directly",expectedHeadOid:$expectedHeadOid,response:$response}')"
             else
               ENABLE_RESPONSE=''
               if ENABLE_RESPONSE="$(gh api graphql \
@@ -622,6 +560,22 @@ jobs:
                   emit_record
                   exit 1
                 fi
+                add_event "$(jq -cn --arg expectedHeadOid "$EXPECTED_HEAD" --argjson response "$ENABLE_RESPONSE" '{type:"enable_auto_merge",expectedHeadOid:$expectedHeadOid,response:$response}')"
+                CONFIRM_READ="$(graphql_pr)"
+                CONFIRM_STATE="$(jq -r '.data.repository.pullRequest.state // ""' <<< "$CONFIRM_READ")"
+                case "$CONFIRM_STATE" in
+                  OPEN)
+                    ENABLED_REQUEST="$(jq -c '.data.enablePullRequestAutoMerge.pullRequest.autoMergeRequest' <<< "$ENABLE_RESPONSE")"
+                    require_pr_state "$CONFIRM_READ" "$EXPECTED_HEAD" "$TITLE_JSON" "$NEW_BODY_JSON" "$ENABLED_REQUEST"
+                    ;;
+                  MERGED)
+                    require_pr_state "$CONFIRM_READ" "$EXPECTED_HEAD" "$TITLE_JSON" "$NEW_BODY_JSON" any MERGED
+                    ;;
+                  *)
+                    printf '%s\n' 'auto-merge readback did not confirm an open or merged pull request' >&2
+                    exit 1
+                    ;;
+                esac
                 PATH_RESULT=enabled
                 ENABLE_EXPECTED_HEAD="$EXPECTED_HEAD"
                 MUTATION_METHOD="$(jq -r '.data.enablePullRequestAutoMerge.pullRequest.autoMergeRequest.mergeMethod // ""' <<< "$ENABLE_RESPONSE")"
@@ -629,32 +583,13 @@ jobs:
                 MUTATION_BODY="$(jq -r '.data.enablePullRequestAutoMerge.pullRequest.autoMergeRequest.commitBody // ""' <<< "$ENABLE_RESPONSE")"
                 ENABLED_BY_TYPE="$(jq -r '.data.enablePullRequestAutoMerge.pullRequest.autoMergeRequest.enabledBy.__typename // ""' <<< "$ENABLE_RESPONSE")"
                 ENABLED_BY_LOGIN="$(jq -r '.data.enablePullRequestAutoMerge.pullRequest.autoMergeRequest.enabledBy.login // ""' <<< "$ENABLE_RESPONSE")"
-                add_event "$(jq -cn --arg expectedHeadOid "$CURRENT_HEAD" --argjson response "$ENABLE_RESPONSE" '{type:"enable_auto_merge",expectedHeadOid:$expectedHeadOid,response:$response}')"
-                CONFIRM_READ="$(graphql_pr)"
-                CONFIRM_STATE="$(jq -r '.data.repository.pullRequest.state // ""' <<< "$CONFIRM_READ")"
-                require_pr_read "$CONFIRM_READ" "$EXPECTED_HEAD" "$CONFIRM_STATE" "$TITLE" || { emit_record; exit 1; }
-                if [[ "$CONFIRM_STATE" != MERGED && "$CONFIRM_STATE" != OPEN ]]; then
-                  emit_record
-                  exit 1
-                fi
-                if [[ "$CONFIRM_STATE" == OPEN ]] && ! jq -e --arg title "$TITLE" --arg body "$SIGNOFF" '
-                  .data.repository.pullRequest.autoMergeRequest as $request |
-                  ($request | type == "object") and $request.mergeMethod == "SQUASH" and
-                  $request.commitHeadline == $title and $request.commitBody == $body
-                ' <<< "$CONFIRM_READ" > /dev/null; then
-                  printf '%s\n' 'auto-merge readback did not confirm its postcondition' >&2
-                  FINAL_FAILURE=1
-                  emit_record
-                  exit 1
-                fi
               else
                 ENABLE_ERROR="$ENABLE_RESPONSE"
                 CURRENT="$(graphql_pr)"
-                require_ready_to_write "$CURRENT" "$EXPECTED_HEAD" "$TITLE" "$NEW_BODY"
-                CURRENT_HEAD="$(jq -r '.data.repository.pullRequest.headRefOid' <<< "$CURRENT")"
+                require_pr_state "$CURRENT" "$EXPECTED_HEAD" "$TITLE_JSON" "$NEW_BODY_JSON" null
                 CURRENT_STATE="$(jq -r '.data.repository.pullRequest.mergeStateStatus' <<< "$CURRENT")"
                 add_event "$(jq -cn --arg error "$ENABLE_ERROR" --argjson read "$CURRENT" '{type:"enable_auto_merge_failed",error:$error,read:$read}')"
-                if [[ "$CURRENT_HEAD" == "$EXPECTED_HEAD" && "$CURRENT_STATE" == CLEAN ]]; then
+                if [[ "$CURRENT_STATE" == CLEAN ]]; then
                   MERGE_RESPONSE="$(gh api graphql \
                     -F pullRequestId="$PR_NODE" \
                     -F expectedHeadOid="$EXPECTED_HEAD" \
@@ -662,7 +597,7 @@ jobs:
                     -F commitBody="$SIGNOFF" \
                     -f query="mutation(\$pullRequestId:ID!,\$expectedHeadOid:GitObjectID!,\$commitHeadline:String!,\$commitBody:String!){mergePullRequest(input:{pullRequestId:\$pullRequestId,mergeMethod:SQUASH,commitHeadline:\$commitHeadline,commitBody:\$commitBody,expectedHeadOid:\$expectedHeadOid}){pullRequest{id state headRefOid mergedAt mergedBy{__typename login} mergeCommit{oid}}}}")"
                   add_event "$(jq -cn --argjson response "$MERGE_RESPONSE" '{type:"merge_response",response:$response}')"
-              if ! jq -e --arg id "$PR_NODE" --arg head "$EXPECTED_HEAD" '.data.mergePullRequest.pullRequest as $pr | ($pr | type == "object") and $pr.id == $id and $pr.state == "MERGED" and $pr.headRefOid == $head and ($pr.mergedAt | type == "string" and length > 0) and ($pr.mergeCommit.oid | type == "string" and test("^[0-9a-f]{40}$"))' <<< "$MERGE_RESPONSE" > /dev/null; then
+                  if ! jq -e --arg id "$PR_NODE" --arg head "$EXPECTED_HEAD" '.data.mergePullRequest.pullRequest as $pr | ($pr | type == "object") and $pr.id == $id and $pr.state == "MERGED" and $pr.headRefOid == $head and ($pr.mergedAt | type == "string" and length > 0) and ($pr.mergeCommit.oid | type == "string" and test("^[0-9a-f]{40}$"))' <<< "$MERGE_RESPONSE" > /dev/null; then
                     printf '%s\n' 'fallback merge response did not confirm a merged pull request' >&2
                     FINAL_FAILURE=1
                     emit_record
@@ -673,7 +608,7 @@ jobs:
                   MUTATION_METHOD=SQUASH
                   MUTATION_HEADLINE="$TITLE"
                   MUTATION_BODY="$SIGNOFF"
-                  add_event "$(jq -cn --arg expectedHeadOid "$CURRENT_HEAD" --argjson response "$MERGE_RESPONSE" '{type:"merge_directly_after_enable_failure",expectedHeadOid:$expectedHeadOid,response:$response}')"
+                  add_event "$(jq -cn --arg expectedHeadOid "$EXPECTED_HEAD" --argjson response "$MERGE_RESPONSE" '{type:"merge_directly_after_enable_failure",expectedHeadOid:$expectedHeadOid,response:$response}')"
                 else
                   FINAL_FAILURE=1
                 fi
