@@ -26,10 +26,18 @@ jobs:
           set -euo pipefail
           if [[ "${HANDSHAKE_BOUNDED:-}" != 1 ]]; then
             export HANDSHAKE_BOUNDED=1
-            exec timeout --signal=KILL 120s bash "$0"
+            set +e
+            timeout --signal=KILL 120s bash "$0"
+            STATUS=$?
+            set -e
+            if (( STATUS == 124 || STATUS == 137 )); then
+              printf '%s\n' 'timed out waiting for the matching auto-merge request' >&2
+              exit 1
+            fi
+            exit "$STATUS"
           fi
           readonly API="repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER"
-          readonly DEADLINE=$((SECONDS + 120))
+          readonly DEADLINE=$((SECONDS + 119))
           api() {
             local remaining=$((DEADLINE - SECONDS))
             if (( remaining <= 0 )); then
