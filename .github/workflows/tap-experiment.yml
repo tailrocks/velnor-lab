@@ -563,14 +563,14 @@ jobs:
                 -F commitBody="$SIGNOFF" \
                 -f query="mutation(\$pullRequestId:ID!,\$expectedHeadOid:GitObjectID!,\$commitHeadline:String!,\$commitBody:String!){enablePullRequestAutoMerge(input:{pullRequestId:\$pullRequestId,mergeMethod:SQUASH,commitHeadline:\$commitHeadline,commitBody:\$commitBody,expectedHeadOid:\$expectedHeadOid}){pullRequest{id headRefOid autoMergeRequest{mergeMethod commitHeadline commitBody enabledBy{__typename login}}}}}")"; then
                 add_event "$(jq -cn --argjson response "$ENABLE_RESPONSE" '{type:"enable_response",response:$response}')"
-                if ! jq -e --arg id "$PR_NODE" --arg head "$EXPECTED_HEAD" --arg title "$TITLE" --arg body "$SIGNOFF" '
+                if ! jq -e --arg id "$PR_NODE" --arg head "$EXPECTED_HEAD" --arg title "$TITLE" --arg body "$SIGNOFF" --arg bot "$BOT_LOGIN" '
                   .data.enablePullRequestAutoMerge.pullRequest as $pr |
                   ($pr | type == "object") and $pr.id == $id and $pr.headRefOid == $head and
                   ($pr.autoMergeRequest | type == "object") and
                   $pr.autoMergeRequest.mergeMethod == "SQUASH" and
                   $pr.autoMergeRequest.commitHeadline == $title and $pr.autoMergeRequest.commitBody == $body and
-                  ($pr.autoMergeRequest.enabledBy.__typename | type == "string" and length > 0) and
-                  ($pr.autoMergeRequest.enabledBy.login | type == "string" and length > 0)
+                  $pr.autoMergeRequest.enabledBy.__typename == "Bot" and
+                  $pr.autoMergeRequest.enabledBy.login == $bot
                 ' <<< "$ENABLE_RESPONSE" > /dev/null; then
                   printf '%s\n' 'auto-merge enable response did not confirm its postcondition' >&2
                   FINAL_FAILURE=1
