@@ -86,11 +86,13 @@ jobs:
           readonly TITLE="experiment $CASE $PAYLOAD"
           AUTH_HEADER="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
           COMMIT_IDENTITY="$(gh api users/tailrocks-lab-tap-bot%5Bbot%5D)"
+          jq -e '.login == "tailrocks-lab-tap-bot[bot]" and .id == 362544673 and .node_id == "BOT_kgDOFZv-IQ" and .type == "Bot"' <<< "$COMMIT_IDENTITY" > /dev/null
           BOT_LOGIN="$(jq -r '.login' <<< "$COMMIT_IDENTITY")"
           BOT_ID="$(jq -r '.id' <<< "$COMMIT_IDENTITY")"
           BOT_EMAIL="$BOT_ID+$BOT_LOGIN@users.noreply.github.com"
           SIGNOFF="Signed-off-by: $BOT_LOGIN <$BOT_EMAIL>"
           readonly AUTH_HEADER COMMIT_IDENTITY BOT_LOGIN BOT_ID BOT_EMAIL SIGNOFF
+          readonly BOT_GRAPHQL_LOGIN=tailrocks-lab-tap-bot
 
           git_with_token() {
             GIT_CONFIG_COUNT=1 \
@@ -99,10 +101,19 @@ jobs:
               git "$@"
           }
 
+          remote_head() {
+            local ref="$1" rows
+            rows="$(git_with_token ls-remote --heads origin "$ref")" || return 1
+            awk -v ref="$ref" '
+              $2 == ref { if (NF != 2 || length($1) != 40 || $1 !~ /^[0-9a-f]+$/ || ++count > 1) exit 1; sha=$1 }
+              END { if (count == 1) print sha }
+            ' <<< "$rows"
+          }
+
           graphql_pr() {
             gh api graphql \
               -F number="$PR_NUMBER" \
-              -f query="query(\$number:Int!){repository(owner:\"tailrocks\",name:\"velnor-lab\"){pullRequest(number:\$number){id number title state baseRefName headRefName headRefOid mergeStateStatus autoMergeRequest{mergeMethod commitHeadline commitBody enabledBy{__typename login}}}}}"
+              -f query="query(\$number:Int!){repository(owner:\"tailrocks\",name:\"velnor-lab\"){pullRequest(number:\$number){id number title body state baseRefName headRefName headRefOid mergeStateStatus autoMergeRequest{mergeMethod commitHeadline commitBody enabledBy{__typename login}}}}}"
           }
 
           require_pr_read() {
@@ -120,6 +131,7 @@ jobs:
               ($pr.headRefOid == $head) and ($head | test("^[0-9a-f]{40}$")) and
               ($pr.state == $state) and
               ($pr.title | type == "string") and
+              ($pr.body | type == "string") and
               ($pr.title == $title) and
               ($pr | has("autoMergeRequest")) and
               (($pr.autoMergeRequest == null) or
@@ -131,6 +143,19 @@ jobs:
               printf '%s\n' 'pull request readback was absent, malformed, or bound to a different state' >&2
               return 1
             fi
+          }
+
+          require_ready_to_write() {
+            local read="$1" head="$2" title="$3" body="$4"
+            require_pr_read "$read" "$head" OPEN "$title" || return 1
+            if ! jq -e --arg body "$body" '.data.repository.pullRequest | .body == $body and .mergeStateStatus != "UNKNOWN" and has("autoMergeRequest") and .autoMergeRequest == null' <<< "$read" > /dev/null; then
+              printf '%s\n' 'pull request body or auto-merge request changed before write' >&2
+              return 1
+            fi
+          }
+
+          require_disable_response() {
+            jq -e --arg id "$PR_NODE" '.data.disablePullRequestAutoMerge.pullRequest | type == "object" and .id == $id and has("autoMergeRequest") and .autoMergeRequest == null' <<< "$1" > /dev/null
           }
 
           require_rest_pr_read() {
@@ -215,7 +240,9 @@ jobs:
             else
               PUSH_RC=$?
             fi
-            AFTER_SHA="$(git_with_token ls-remote origin "refs/heads/$BASE_BRANCH" | awk 'NR == 1 {print $1}')"
+            AFTER_SHA=''
+            AFTER_READ_FAILED=false
+            AFTER_SHA="$(remote_head "refs/heads/$BASE_BRANCH")" || AFTER_READ_FAILED=true
             jq -cn \
               --arg attemptedSha "$ATTEMPTED_SHA" \
               --arg ref "refs/heads/$BASE_BRANCH" \
@@ -225,7 +252,7 @@ jobs:
               '{attemptedSha:$attemptedSha,ref:$ref,beforeSha:$beforeSha,afterSha:$afterSha,pushExitCode:$pushExitCode}' \
               | sed 's/^/RECORD /'
             RECORD_EMITTED=true
-            if (( PUSH_RC == 0 )) || [[ "$AFTER_SHA" != "$BASE_SHA" ]]; then
+            if (( PUSH_RC == 0 )) || [[ "$AFTER_READ_FAILED" == true || "$AFTER_SHA" != "$BASE_SHA" ]]; then
               printf '%s\n' 'direct-control push did not confirm the expected rejected-push postcondition' >&2
               exit 1
             fi
@@ -243,7 +270,7 @@ jobs:
               ;;
           esac
 
-          REMOTE_SHA="$(git_with_token ls-remote --heads origin "refs/heads/$PROPOSAL_BRANCH" | awk 'NR == 1 {print $1}')"
+          REMOTE_SHA="$(remote_head "refs/heads/$PROPOSAL_BRANCH")"
           PREVIOUS_HEAD="$REMOTE_SHA"
           add_event "$(jq -cn --arg ref "refs/heads/$PROPOSAL_BRANCH" --arg sha "$REMOTE_SHA" '{type:"observe_ref",ref:$ref,sha:$sha}')"
           LEASE_SHA="$REMOTE_SHA"
@@ -337,6 +364,7 @@ jobs:
                   -F pullRequestId="$PR_NODE" \
                   -f query="mutation(\$pullRequestId:ID!){disablePullRequestAutoMerge(input:{pullRequestId:\$pullRequestId}){pullRequest{id autoMergeRequest{enabledAt}}}}")"
                 add_event "$(jq -cn --argjson response "$DISABLE_RESPONSE" '{type:"disable_auto_merge",response:$response}')"
+                require_disable_response "$DISABLE_RESPONSE"
                 DISABLED_READ="$(graphql_pr)"
                 require_pr_read "$DISABLED_READ" "$PR_HEAD"
                 add_event "$(jq -cn --argjson read "$DISABLED_READ" '{type:"read_after_disable",read:$read}')"
@@ -387,6 +415,10 @@ jobs:
             ATTEMPTED_SHA="$(git rev-parse HEAD)"
             LEASE_SHA="$REMOTE_SHA"
             EXPECTED_HEAD="$ATTEMPTED_SHA"
+            if [[ -n "$PR_NUMBER" ]]; then
+              WRITE_READ="$(graphql_pr)"
+              require_ready_to_write "$WRITE_READ" "$PR_HEAD" "$OLD_TITLE" "$NEW_BODY"
+            fi
             PUSH_RC=0
             if [[ -n "$REMOTE_SHA" ]]; then
               if git_with_token push --force-with-lease="refs/heads/$PROPOSAL_BRANCH:$LEASE_SHA" origin "HEAD:refs/heads/$PROPOSAL_BRANCH"; then
@@ -401,8 +433,11 @@ jobs:
                 PUSH_RC=$?
               fi
             fi
-            RESULTING_HEAD="$(git_with_token ls-remote --heads origin "refs/heads/$PROPOSAL_BRANCH" | awk 'NR == 1 {print $1}')"
-            add_event "$(jq -cn --arg attemptedSha "$ATTEMPTED_SHA" --arg resultingHead "$RESULTING_HEAD" --argjson exitCode "$PUSH_RC" '{type:"push",attemptedSha:$attemptedSha,resultingHead:$resultingHead,exitCode:$exitCode}')"
+            add_event "$(jq -cn --arg attemptedSha "$ATTEMPTED_SHA" --argjson exitCode "$PUSH_RC" '{type:"push",attemptedSha:$attemptedSha,exitCode:$exitCode}')"
+            REF_READ_FAILED=false
+            RESULTING_HEAD="$(remote_head "refs/heads/$PROPOSAL_BRANCH")" || REF_READ_FAILED=true
+            EVENTS="$(jq -c --arg head "$RESULTING_HEAD" '.[-1].resultingHead = $head' <<< "$EVENTS")"
+            add_event "$(jq -cn --arg resultingHead "$RESULTING_HEAD" --argjson failed "$REF_READ_FAILED" '{type:"read_after_push",resultingHead:$resultingHead,failed:$failed}')"
             if (( PUSH_RC != 0 )); then
               FINAL_FAILURE=1
               if [[ -n "$PR_NUMBER" ]]; then
@@ -424,6 +459,7 @@ jobs:
                     -F pullRequestId="$PR_NODE" \
                     -f query="mutation(\$pullRequestId:ID!){disablePullRequestAutoMerge(input:{pullRequestId:\$pullRequestId}){pullRequest{id autoMergeRequest{enabledAt}}}}")"
                   add_event "$(jq -cn --argjson response "$FAILED_DISABLE" '{type:"disable_after_failed_lease",response:$response}')"
+                  require_disable_response "$FAILED_DISABLE" || { emit_record; exit 1; }
                   FAILED_READ="$(graphql_pr)"
                   require_pr_read "$FAILED_READ" "$FAILED_HEAD" || { emit_record; exit 1; }
                 fi
@@ -435,6 +471,10 @@ jobs:
                 fi
               fi
               emit_record
+              exit 1
+            fi
+            if [[ "$REF_READ_FAILED" == true ]]; then
+              printf '%s\n' 'could not read proposal ref after push' >&2
               exit 1
             fi
             if [[ "$RESULTING_HEAD" != "$EXPECTED_HEAD" ]]; then
@@ -450,7 +490,7 @@ jobs:
           fi
 
           if [[ -z "$PR_NUMBER" ]]; then
-            CREATE_HEAD="$(git_with_token ls-remote --heads origin "refs/heads/$PROPOSAL_BRANCH" | awk 'NR == 1 {print $1}')"
+            CREATE_HEAD="$(remote_head "refs/heads/$PROPOSAL_BRANCH")"
             if [[ "$CREATE_HEAD" != "$EXPECTED_HEAD" ]]; then
               printf '%s\n' 'proposal ref changed before pull request creation' >&2
               emit_record
@@ -486,11 +526,15 @@ jobs:
 
           CURRENT="$(graphql_pr)"
           require_pr_read "$CURRENT" "$EXPECTED_HEAD"
+          if [[ "$(jq -r '.data.repository.pullRequest.mergeStateStatus' <<< "$CURRENT")" == UNKNOWN ]]; then
+            printf '%s\n' 'pull request merge state is unknown' >&2
+            exit 1
+          fi
           CURRENT_HEAD="$(jq -r '.data.repository.pullRequest.headRefOid' <<< "$CURRENT")"
           CURRENT_STATE="$(jq -r '.data.repository.pullRequest.mergeStateStatus' <<< "$CURRENT")"
           MATCHING_AUTO_MERGE=false
           CURRENT_AUTO_MERGE="$(jq -c '.data.repository.pullRequest.autoMergeRequest' <<< "$CURRENT")"
-          if [[ "$IDENTICAL" == true && "$AUTOMERGE" == yes && "$PR_HEAD" == "$EXPECTED_HEAD" && "$OLD_TITLE" == "$TITLE" && "$FIRST_LINE" == 'automerge: yes' && "$CURRENT_AUTO_MERGE" != null ]]; then
+          if [[ "$IDENTICAL" == true && "$AUTOMERGE" == yes && "$PR_HEAD" == "$EXPECTED_HEAD" && "$OLD_TITLE" == "$TITLE" && "$FIRST_LINE" == 'automerge: yes' && "$CURRENT_AUTO_MERGE" != null ]] && jq -e --arg body "$NEW_BODY" '.data.repository.pullRequest.body == $body' <<< "$CURRENT" > /dev/null; then
             if jq -e --arg title "$TITLE" --arg signoff "$SIGNOFF" '
               .data.repository.pullRequest.autoMergeRequest as $request |
               $request.mergeMethod == "SQUASH" and $request.commitHeadline == $title and ($request.commitBody // "") == $signoff
@@ -505,6 +549,7 @@ jobs:
               -F pullRequestId="$PR_NODE" \
               -f query="mutation(\$pullRequestId:ID!){disablePullRequestAutoMerge(input:{pullRequestId:\$pullRequestId}){pullRequest{id autoMergeRequest{enabledAt}}}}")"
             add_event "$(jq -cn --argjson response "$DISABLE_CURRENT" '{type:"disable_auto_merge_before_final_decision",response:$response}')"
+            require_disable_response "$DISABLE_CURRENT"
             CURRENT="$(graphql_pr)"
             require_pr_read "$CURRENT" "$EXPECTED_HEAD"
             if [[ "$(jq -c '.data.repository.pullRequest.autoMergeRequest' <<< "$CURRENT")" != null ]]; then
@@ -532,7 +577,7 @@ jobs:
             add_event '{"type":"auto_merge","outcome":"skipped","reason":"matching unchanged request preserved"}'
           elif (( FINAL_FAILURE == 0 )) && [[ "$AUTOMERGE" == yes ]]; then
             WRITE_READ="$(graphql_pr)"
-            require_pr_read "$WRITE_READ" "$EXPECTED_HEAD" OPEN "$TITLE"
+            require_ready_to_write "$WRITE_READ" "$EXPECTED_HEAD" "$TITLE" "$NEW_BODY"
             CURRENT_STATE="$(jq -r '.data.repository.pullRequest.mergeStateStatus' <<< "$WRITE_READ")"
             if [[ "$CURRENT_STATE" == CLEAN ]]; then
               MERGE_RESPONSE="$(gh api graphql \
@@ -563,7 +608,7 @@ jobs:
                 -F commitBody="$SIGNOFF" \
                 -f query="mutation(\$pullRequestId:ID!,\$expectedHeadOid:GitObjectID!,\$commitHeadline:String!,\$commitBody:String!){enablePullRequestAutoMerge(input:{pullRequestId:\$pullRequestId,mergeMethod:SQUASH,commitHeadline:\$commitHeadline,commitBody:\$commitBody,expectedHeadOid:\$expectedHeadOid}){pullRequest{id headRefOid autoMergeRequest{mergeMethod commitHeadline commitBody enabledBy{__typename login}}}}}")"; then
                 add_event "$(jq -cn --argjson response "$ENABLE_RESPONSE" '{type:"enable_response",response:$response}')"
-                if ! jq -e --arg id "$PR_NODE" --arg head "$EXPECTED_HEAD" --arg title "$TITLE" --arg body "$SIGNOFF" --arg bot "$BOT_LOGIN" '
+                if ! jq -e --arg id "$PR_NODE" --arg head "$EXPECTED_HEAD" --arg title "$TITLE" --arg body "$SIGNOFF" --arg bot "$BOT_GRAPHQL_LOGIN" '
                   .data.enablePullRequestAutoMerge.pullRequest as $pr |
                   ($pr | type == "object") and $pr.id == $id and $pr.headRefOid == $head and
                   ($pr.autoMergeRequest | type == "object") and
@@ -605,7 +650,7 @@ jobs:
               else
                 ENABLE_ERROR="$ENABLE_RESPONSE"
                 CURRENT="$(graphql_pr)"
-                require_pr_read "$CURRENT" "$EXPECTED_HEAD"
+                require_ready_to_write "$CURRENT" "$EXPECTED_HEAD" "$TITLE" "$NEW_BODY"
                 CURRENT_HEAD="$(jq -r '.data.repository.pullRequest.headRefOid' <<< "$CURRENT")"
                 CURRENT_STATE="$(jq -r '.data.repository.pullRequest.mergeStateStatus' <<< "$CURRENT")"
                 add_event "$(jq -cn --arg error "$ENABLE_ERROR" --argjson read "$CURRENT" '{type:"enable_auto_merge_failed",error:$error,read:$read}')"

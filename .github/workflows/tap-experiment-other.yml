@@ -45,10 +45,15 @@ jobs:
             fi
             timeout --signal=KILL "${remaining}s" gh api "$@"
           }
-          BODY="$(api "$API" --jq '.body // ""')" || {
+          PULL_REQUEST="$(api "$API")" || {
             printf '%s\n' 'timed out reading pull request handshake state' >&2
             exit 1
           }
+          if ! jq -e --argjson number "$PR_NUMBER" --arg head "$HEAD_SHA" 'type == "object" and .number == $number and .head.sha == $head and (.body | type == "string")' <<< "$PULL_REQUEST" > /dev/null; then
+            printf '%s\n' 'pull request handshake state is malformed or does not match the event' >&2
+            exit 1
+          fi
+          BODY="$(jq -r '.body' <<< "$PULL_REQUEST")"
           FIRST_LINE="${BODY%%$'\n'*}"
           if [[ "$FIRST_LINE" != 'automerge: yes' ]]; then
             exit 0
@@ -58,12 +63,12 @@ jobs:
               printf '%s\n' 'timed out reading pull request handshake state' >&2
               exit 1
             }
-            CURRENT_HEAD="$(jq -r '.head.sha' <<< "$PULL_REQUEST")"
-            CURRENT_TITLE="$(jq -r '.title' <<< "$PULL_REQUEST")"
-            AUTO_MERGE="$(jq -c '.auto_merge // empty' <<< "$PULL_REQUEST")"
-            if [[ "$CURRENT_HEAD" == "$HEAD_SHA" && -n "$AUTO_MERGE" ]] && \
-              [[ "$(jq -r '.merge_method' <<< "$AUTO_MERGE")" == squash ]] && \
-              [[ "$(jq -r '.commit_title' <<< "$AUTO_MERGE")" == "$CURRENT_TITLE" ]]; then
+            if jq -e --argjson number "$PR_NUMBER" --arg head "$HEAD_SHA" '
+              .number == $number and .head.sha == $head and
+              (.title | type == "string") and (.auto_merge | type == "object") and
+              .auto_merge.merge_method == "squash" and
+              (.auto_merge.commit_title | type == "string") and .auto_merge.commit_title == .title
+            ' <<< "$PULL_REQUEST" > /dev/null; then
               exit 0
             fi
             REMAINING=$((DEADLINE - SECONDS))
