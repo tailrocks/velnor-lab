@@ -534,6 +534,15 @@ jobs:
           if [[ "$MATCHING_AUTO_MERGE" == false && "$AUTOMERGE" == yes ]]; then
             CURRENT_STATE="$(jq -r '.data.repository.pullRequest.mergeStateStatus' <<< "$CURRENT")"
             if [[ "$CURRENT_STATE" == UNKNOWN ]]; then
+              for (( attempt = 0; attempt < 7; attempt++ )); do
+                sleep 2
+                CURRENT="$(graphql_pr)"
+                require_pr_state "$CURRENT" "$EXPECTED_HEAD" "$TITLE_JSON" "$NEW_BODY_JSON" null
+                CURRENT_STATE="$(jq -r '.data.repository.pullRequest.mergeStateStatus' <<< "$CURRENT")"
+                [[ "$CURRENT_STATE" == UNKNOWN ]] || break
+              done
+            fi
+            if [[ "$CURRENT_STATE" == UNKNOWN ]]; then
               printf '%s\n' 'pull request merge status is not yet determinate' >&2
               exit 1
             fi
