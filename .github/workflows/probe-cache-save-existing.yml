@@ -14,7 +14,7 @@ permissions:
   contents: read
 jobs:
   save:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 5
     outputs:
       first: ${{ steps.first.outcome }}
@@ -42,7 +42,7 @@ jobs:
   observe:
     needs: save
     if: always()
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 5
     permissions:
       contents: read
