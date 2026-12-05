@@ -152,6 +152,7 @@ jobs:
             ' <<< "$read" > /dev/null
           }
 
+          # shellcheck disable=SC2329 # invoked through settle_pr_read
           rest_pr() {
             gh api "repos/$REPOSITORY/pulls/$PR_NUMBER"
           }
