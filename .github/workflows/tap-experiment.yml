@@ -152,6 +152,18 @@ jobs:
             ' <<< "$read" > /dev/null
           }
 
+          rest_pr() {
+            gh api "repos/$REPOSITORY/pulls/$PR_NUMBER"
+          }
+
+          rest_pr_matches() {
+            local read="$1" head="$2" title_json="$3" body_json="$4"
+            jq -e --argjson number "$PR_NUMBER" --arg id "$PR_NODE" --arg branch "$PROPOSAL_BRANCH" --arg head "$head" --argjson title "$title_json" --argjson body "$body_json" '
+              type == "object" and .number == $number and .node_id == $id and .state == "open" and
+              .base.ref == "tap-experiment" and .head.ref == $branch and .head.sha == $head and .title == $title and .body == $body
+            ' <<< "$read" > /dev/null
+          }
+
           require_pr_state() {
             local read="$1" head="$2" title_json="$3" body_json="$4" request_json="${5:-any}" state="${6:-OPEN}"
             add_event "$(jq -cn --argjson read "$read" '{type:"guard_pr_read",read:$read}')"
@@ -164,11 +176,15 @@ jobs:
           record_write() {
             WRITE_DIMENSION="$1"
             WRITE_PRIOR="$2"
+            case "$1" in
+              title|body) WRITE_PENDING=' graphql_pr rest_pr ' ;;
+              *) WRITE_PENDING=' graphql_pr ' ;;
+            esac
           }
 
-          read_pr_settled() {
-            local head="$1" title_json="$2" body_json="$3" request_json="$4"
-            local lag_head="$1" lag_title="$2" lag_body="$3" lag_request="$4" reads=1
+          settle_pr_read() {
+            local reader="$1" matches="$2" head="$3" title_json="$4" body_json="$5" request_json="$6"
+            local lag_head="$3" lag_title="$4" lag_body="$5" lag_request="$6" reads=1 read_rc lagging
             case "$WRITE_DIMENSION" in
               head) lag_head="$WRITE_PRIOR" ;;
               title) lag_title="$WRITE_PRIOR" ;;
@@ -176,27 +192,51 @@ jobs:
               request) lag_request="$WRITE_PRIOR" ;;
             esac
             while :; do
-              SETTLED_READ="$(graphql_pr)" || return $?
-              [[ -n "$WRITE_DIMENSION" ]] || return 0
-              if pr_state_matches "$SETTLED_READ" "$head" "$title_json" "$body_json" "$request_json" OPEN; then
-                return 0
+              read_rc=0
+              SETTLED_READ="$("$reader")" || read_rc=$?
+              [[ "$WRITE_PENDING" == *" $reader "* ]] || return "$read_rc"
+              lagging=false
+              if (( read_rc == 0 )) && "$matches" "$SETTLED_READ" "$head" "$title_json" "$body_json" "$request_json" OPEN; then
+                :
+              elif [[ "$WRITE_DIMENSION" == create ]]; then
+                if jq -e '.data.repository.pullRequest == null and ((.errors // []) | all(.type == "NOT_FOUND"))' <<< "$SETTLED_READ" > /dev/null 2>&1; then
+                  lagging=true
+                fi
+              elif (( read_rc == 0 )) && "$matches" "$SETTLED_READ" "$lag_head" "$lag_title" "$lag_body" "$lag_request" OPEN; then
+                lagging=true
               fi
-              if ! pr_state_matches "$SETTLED_READ" "$lag_head" "$lag_title" "$lag_body" "$lag_request" OPEN; then
-                return 0
+              if [[ "$lagging" == false ]]; then
+                if (( read_rc == 0 )); then
+                  WRITE_PENDING="${WRITE_PENDING// $reader / }"
+                  if [[ -z "${WRITE_PENDING// /}" ]]; then
+                    WRITE_DIMENSION=''
+                    WRITE_PRIOR=''
+                  fi
+                fi
+                return "$read_rc"
               fi
-              add_event "$(jq -cn --arg dimension "$WRITE_DIMENSION" --argjson attempt "$reads" --argjson read "$SETTLED_READ" '{type:"read_lagging_write",dimension:$dimension,attempt:$attempt,read:$read}')"
+              add_event "$(jq -cn --arg dimension "$WRITE_DIMENSION" --arg reader "$reader" --argjson attempt "$reads" --arg read "$SETTLED_READ" '{type:"read_lagging_write",dimension:$dimension,reader:$reader,attempt:$attempt,read:$read}')" || return $?
               if (( reads >= 8 )); then
                 case "$WRITE_DIMENSION" in
                   head) printf '%s\n' "pull request head $WRITE_PRIOR did not reach pushed head $head after $reads reads" >&2 ;;
                   title) printf '%s\n' "pull request title $WRITE_PRIOR did not reach written title $title_json after $reads reads" >&2 ;;
                   body) printf '%s\n' "pull request body $WRITE_PRIOR did not reach written body $body_json after $reads reads" >&2 ;;
                   request) printf '%s\n' "pull request auto-merge request $WRITE_PRIOR did not reach written request $request_json after $reads reads" >&2 ;;
+                  create) printf '%s\n' "pull request $PR_NUMBER was not visible after $reads reads" >&2 ;;
                 esac
                 return 1
               fi
               sleep 2
               reads=$((reads + 1))
             done
+          }
+
+          read_pr_settled() {
+            settle_pr_read graphql_pr pr_state_matches "$@"
+          }
+
+          read_rest_settled() {
+            settle_pr_read rest_pr rest_pr_matches "$@"
           }
 
           matching_request() {
@@ -220,10 +260,7 @@ jobs:
             local title_json="$3"
             local body_json="$4"
             add_event "$(jq -cn --argjson read "$read" '{type:"guard_rest_read",read:$read}')"
-            if ! jq -e --argjson number "$PR_NUMBER" --arg id "$PR_NODE" --arg branch "$PROPOSAL_BRANCH" --arg head "$expected_head" --argjson title "$title_json" --argjson body "$body_json" '
-              type == "object" and .number == $number and .node_id == $id and .state == "open" and
-              .base.ref == "tap-experiment" and .head.ref == $branch and .head.sha == $head and .title == $title and .body == $body
-            ' <<< "$read" > /dev/null; then
+            if ! rest_pr_matches "$read" "$expected_head" "$title_json" "$body_json"; then
               printf '%s\n' 'pull request REST readback did not confirm the requested postcondition' >&2
               return 1
             fi
@@ -259,6 +296,7 @@ jobs:
           EVENTS='[]'
           WRITE_DIMENSION=''
           WRITE_PRIOR=''
+          WRITE_PENDING=''
           SETTLED_READ=''
           PR_NUMBER=''
           PR_NODE=''
@@ -433,7 +471,8 @@ jobs:
               gh api --method PATCH "repos/$REPOSITORY/pulls/$PR_NUMBER" --input - \
                 -H 'Content-Type: application/json' <<< "{\"body\":$NEW_BODY_JSON}" > /dev/null
               record_write body "$PR_BODY_JSON"
-              BODY_READ="$(gh api "repos/$REPOSITORY/pulls/$PR_NUMBER")"
+              read_rest_settled "$PR_HEAD" "$OLD_TITLE_JSON" "$NEW_BODY_JSON" null
+              BODY_READ="$SETTLED_READ"
               require_rest_pr_read "$BODY_READ" "$PR_HEAD" "$OLD_TITLE_JSON" "$NEW_BODY_JSON"
               add_event '{"type":"patch_body","outcome":"updated"}'
             else
@@ -556,6 +595,7 @@ jobs:
             fi
             OLD_TITLE_JSON="$TITLE_JSON"
             add_event "$(jq -cn --argjson number "$PR_NUMBER" '{type:"create_pull_request",number:$number}')"
+            record_write create null
           elif [[ "$OLD_TITLE_JSON" == "$TITLE_JSON" ]]; then
             add_event '{"type":"patch_title","outcome":"skipped","reason":"already reconciled"}'
           fi
@@ -582,7 +622,8 @@ jobs:
             require_pr_state "$WRITE_READ" "$EXPECTED_HEAD" "$OLD_TITLE_JSON" "$NEW_BODY_JSON" null
             gh api --method PATCH "repos/$REPOSITORY/pulls/$PR_NUMBER" -f title="$TITLE" > /dev/null
             record_write title "$OLD_TITLE_JSON"
-            TITLE_READ="$(gh api "repos/$REPOSITORY/pulls/$PR_NUMBER")"
+            read_rest_settled "$EXPECTED_HEAD" "$TITLE_JSON" "$NEW_BODY_JSON" null
+            TITLE_READ="$SETTLED_READ"
             require_rest_pr_read "$TITLE_READ" "$EXPECTED_HEAD" "$TITLE_JSON" "$NEW_BODY_JSON"
             add_event "$(jq -cn --arg title "$TITLE" '{type:"patch_title",outcome:"updated",title:$title}')"
           fi
