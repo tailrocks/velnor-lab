@@ -200,7 +200,9 @@ jobs:
               if (( read_rc == 0 )) && "$matches" "$SETTLED_READ" "$head" "$title_json" "$body_json" "$request_json" OPEN; then
                 :
               elif [[ "$WRITE_DIMENSION" == create ]]; then
-                if jq -e '.data.repository.pullRequest == null and ((.errors // []) | all(.type == "NOT_FOUND"))' <<< "$SETTLED_READ" > /dev/null 2>&1; then
+                if (( read_rc == 0 )) && ! jq -e true <<< "$SETTLED_READ" > /dev/null 2>&1; then
+                  lagging=true
+                elif jq -e '.data.repository.pullRequest == null and ((.errors // []) | all(.type == "NOT_FOUND"))' <<< "$SETTLED_READ" > /dev/null 2>&1; then
                   lagging=true
                 fi
               elif (( read_rc == 0 )) && "$matches" "$SETTLED_READ" "$lag_head" "$lag_title" "$lag_body" "$lag_request" OPEN; then
@@ -216,7 +218,7 @@ jobs:
                 fi
                 return "$read_rc"
               fi
-              add_event "$(jq -cn --arg dimension "$WRITE_DIMENSION" --arg reader "$reader" --argjson attempt "$reads" --arg read "$SETTLED_READ" '{type:"read_lagging_write",dimension:$dimension,reader:$reader,attempt:$attempt,read:$read}')" || return $?
+              add_event "$(jq -cn --arg dimension "$WRITE_DIMENSION" --arg reader "$reader" --argjson attempt "$reads" --arg raw "$SETTLED_READ" '{type:"read_lagging_write",dimension:$dimension,reader:$reader,attempt:$attempt,read:($raw | try fromjson catch $raw)}')" || return $?
               if (( reads >= 8 )); then
                 case "$WRITE_DIMENSION" in
                   head) printf '%s\n' "pull request head $WRITE_PRIOR did not reach pushed head $head after $reads reads" >&2 ;;
