@@ -505,6 +505,21 @@ jobs:
           fi
 
           CURRENT="$(graphql_pr)"
+          if [[ "$IDENTICAL" == false ]]; then
+            HEAD_READS=1
+            OBSERVED_HEAD="$(jq -r '.data.repository.pullRequest.headRefOid // empty' <<< "$CURRENT")"
+            while [[ "$OBSERVED_HEAD" != "$EXPECTED_HEAD" ]]; do
+              require_pr_state "$CURRENT" "$OBSERVED_HEAD" "$OLD_TITLE_JSON" "$NEW_BODY_JSON" null
+              if (( HEAD_READS >= 8 )); then
+                printf '%s\n' "pull request head $OBSERVED_HEAD did not reach pushed head $EXPECTED_HEAD after $HEAD_READS reads" >&2
+                exit 1
+              fi
+              sleep 2
+              CURRENT="$(graphql_pr)"
+              HEAD_READS=$((HEAD_READS + 1))
+              OBSERVED_HEAD="$(jq -r '.data.repository.pullRequest.headRefOid // empty' <<< "$CURRENT")"
+            done
+          fi
           require_pr_state "$CURRENT" "$EXPECTED_HEAD" "$OLD_TITLE_JSON" "$NEW_BODY_JSON"
           MATCHING_AUTO_MERGE=false
           CURRENT_AUTO_MERGE="$(jq -c '.data.repository.pullRequest.autoMergeRequest' <<< "$CURRENT")"
