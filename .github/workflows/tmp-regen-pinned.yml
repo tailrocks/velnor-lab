@@ -1,0 +1,43 @@
+name: Temporary pinned regeneration
+
+on:
+  push:
+    branches:
+      - 'tmp/regen-*'
+
+permissions:
+  contents: read
+
+jobs:
+  regenerate:
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Check out the pinned repository revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: '${{ github.sha }}'
+          persist-credentials: false
+
+      - name: Download and verify pinned velnor-gen
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/velnor-gen-x86_64-unknown-linux-musl.tar.gz"
+          url="https://github.com/tailrocks/velnor-new/releases/download/tools-v0.1.125/velnor-gen-x86_64-unknown-linux-musl.tar.gz"
+          curl --fail --location --silent --show-error "$url" --output "$archive"
+          printf '%s  %s\n' 'ab658953b335565316005efec15941ec6bad7762aa39e687e13be0ea41ec2e84' "$archive" | sha256sum --check
+          tar -xzf "$archive" -C "$RUNNER_TEMP"
+          chmod +x "$RUNNER_TEMP/velnor-gen"
+
+      - name: Regenerate and verify
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/velnor-gen" generate
+          "$RUNNER_TEMP/velnor-gen" check --verify-release
+
+      - name: Show regenerated diff
+        run: |
+          set -euo pipefail
+          printf '%s\n' '=== REGEN DIFF BEGIN'
+          git diff --stat -- .github/workflows .velnor/job-authority-inventory.json
+          git diff -- .github/workflows .velnor/job-authority-inventory.json
+          printf '%s\n' '=== REGEN DIFF END'
