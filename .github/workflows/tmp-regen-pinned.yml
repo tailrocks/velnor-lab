@@ -31,6 +31,9 @@ jobs:
       - name: Regenerate and verify
         run: |
           set -euo pipefail
+          git rm -q --cached .github/workflows/tmp-regen-pinned.yml
+          rm -f .github/workflows/tmp-regen-pinned.yml
+          git -c user.name=ci -c user.email=ci@localhost commit -q -m "drop temporary workflow before regeneration"
           "$RUNNER_TEMP/velnor-gen" generate
           "$RUNNER_TEMP/velnor-gen" check --verify-release
 
