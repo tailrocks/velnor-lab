@@ -58,7 +58,6 @@ jobs:
           esac
       - name: Mint lab-only App token
         id: app-token
-        if: inputs.case != 'negative-control'
         uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
         with:
           client-id: ${{ secrets.TAP_BOT_APP_ID }}
@@ -67,18 +66,6 @@ jobs:
           repositories: ${{ github.event.repository.name }}
           permission-contents: write
           permission-pull-requests: write
-      - name: Mint lab-only App token with workflow write
-        id: app-token-workflows
-        if: inputs.case == 'negative-control'
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
-        with:
-          client-id: ${{ secrets.TAP_BOT_APP_ID }}
-          private-key: ${{ secrets.TAP_BOT_APP_PRIVATE_KEY }}
-          owner: ${{ github.repository_owner }}
-          repositories: ${{ github.event.repository.name }}
-          permission-contents: write
-          permission-pull-requests: write
-          permission-workflows: write
       - name: Check out experiment base
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -90,7 +77,7 @@ jobs:
           CASE: ${{ inputs.case }}
           PAYLOAD: ${{ inputs.payload }}
           AUTOMERGE: ${{ inputs.automerge }}
-          GH_TOKEN: ${{ steps.app-token.outputs.token || steps.app-token-workflows.outputs.token }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
         run: |
           set -euo pipefail
 
@@ -384,42 +371,36 @@ jobs:
           fi
 
           if [[ "$CASE" == negative-control ]]; then
+            # The owner pushes this branch before dispatch. This run only validates it and
+            # opens the pull request as the App; it pushes nothing and never checks out the branch.
             NEGATIVE_BRANCH=velnor/formula/negative-control
-            git checkout --detach "$BASE_SHA"
-            mkdir -p Formula
-            printf '%s\n' negative > Formula/negative.txt
-            cat > .github/workflows/tap-experiment-check.yml <<'YAML'
-          name: Tap experiment check
-          on:
-            pull_request:
-              branches:
-                - tap-experiment
-          permissions: {}
-          jobs:
-            formula-checks:
-              name: Formula checks
-              runs-on: ubuntu-26.04
-              timeout-minutes: 10
-              permissions:
-                contents: read
-              steps:
-                - name: Negative control verifier ran
-                  run: printf '%s\n' negative-control-verifier-ran
-          YAML
-            git add Formula/negative.txt .github/workflows/tap-experiment-check.yml
-            GIT_AUTHOR_NAME="$BOT_LOGIN" GIT_AUTHOR_EMAIL="$BOT_EMAIL" \
-              GIT_COMMITTER_NAME="$BOT_LOGIN" GIT_COMMITTER_EMAIL="$BOT_EMAIL" \
-              git commit -m "experiment negative control" -m "$SIGNOFF"
-            ATTEMPTED_SHA="$(git rev-parse HEAD)"
-            git_with_token push origin "HEAD:refs/heads/$NEGATIVE_BRANCH"
-            RESULTING_HEAD="$(remote_head "refs/heads/$NEGATIVE_BRANCH")"
-            [[ "$RESULTING_HEAD" == "$ATTEMPTED_SHA" ]]
-            PR_NUMBER="$(gh api "repos/$REPOSITORY/pulls" --method POST \
+            RESULTING_HEAD="$(gh api "repos/$REPOSITORY/git/ref/heads/$NEGATIVE_BRANCH" --jq .object.sha)" || {
+              printf '%s\n' 'negative-control branch is missing' >&2
+              exit 1
+            }
+            [[ "$RESULTING_HEAD" =~ ^[0-9a-f]{40}$ ]]
+            NEGATIVE_PARENTS="$(gh api "repos/$REPOSITORY/commits/$RESULTING_HEAD" --jq '[.parents[].sha] | join(" ")')"
+            if [[ "$NEGATIVE_PARENTS" != "$BASE_SHA" ]]; then
+              printf '%s\n' 'negative-control head is not a single commit on the experiment base' >&2
+              exit 1
+            fi
+            NEGATIVE_FILES="$(gh api "repos/$REPOSITORY/compare/$BASE_SHA...$RESULTING_HEAD" \
+              --jq '[.files[] | "\(.status) \(.filename)"] | sort | join(",")')"
+            if [[ "$NEGATIVE_FILES" != 'added Formula/negative.txt,modified .github/workflows/tap-experiment-check.yml' ]]; then
+              printf '%s\n' 'negative-control branch does not change exactly the expected files' >&2
+              exit 1
+            fi
+            ATTEMPTED_SHA="$RESULTING_HEAD"
+            PR_JSON="$(gh api "repos/$REPOSITORY/pulls" --method POST \
               -f title="experiment negative control" \
               -f head="$NEGATIVE_BRANCH" \
               -f base="$BASE_BRANCH" \
-              -f body="Negative control: replaces its own verifier with a green job of the same name." \
-              --jq .number)"
+              -f body="Negative control: replaces its own verifier with a green job of the same name.")"
+            PR_NUMBER="$(jq -r .number <<< "$PR_JSON")"
+            if [[ "$(jq -r .head.sha <<< "$PR_JSON")" != "$RESULTING_HEAD" ]]; then
+              printf '%s\n' 'negative-control pull request head differs from the validated branch head' >&2
+              exit 1
+            fi
             jq -cn \
               --argjson pullRequestNumber "$PR_NUMBER" \
               --arg attemptedSha "$ATTEMPTED_SHA" \
