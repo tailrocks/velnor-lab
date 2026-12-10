@@ -374,11 +374,19 @@ jobs:
             # The owner pushes this branch before dispatch. This run only validates it and
             # opens the pull request as the App; it pushes nothing and never checks out the branch.
             NEGATIVE_BRANCH=velnor/formula/negative-control
-            RESULTING_HEAD="$(gh api "repos/$REPOSITORY/git/ref/heads/$NEGATIVE_BRANCH" --jq .object.sha)" || {
-              printf '%s\n' 'negative-control branch is missing' >&2
+            READ_ERROR_FILE="$(mktemp)"
+            if ! RESULTING_HEAD="$(gh api "repos/$REPOSITORY/git/ref/heads/$NEGATIVE_BRANCH" --jq .object.sha 2>"$READ_ERROR_FILE")"; then
+              if grep -q 'HTTP 404' "$READ_ERROR_FILE"; then
+                printf '%s\n' 'negative-control branch is missing (HTTP 404)' >&2
+              else
+                printf 'negative-control branch read failed with an error other than 404: %s\n' "$(cat "$READ_ERROR_FILE")" >&2
+              fi
               exit 1
-            }
-            [[ "$RESULTING_HEAD" =~ ^[0-9a-f]{40}$ ]]
+            fi
+            if [[ ! "$RESULTING_HEAD" =~ ^[0-9a-f]{40}$ ]]; then
+              printf 'negative-control branch read returned %s, not a 40-character commit SHA\n' "$RESULTING_HEAD" >&2
+              exit 1
+            fi
             NEGATIVE_PARENTS="$(gh api "repos/$REPOSITORY/commits/$RESULTING_HEAD" --jq '[.parents[].sha] | join(" ")')"
             if [[ "$NEGATIVE_PARENTS" != "$BASE_SHA" ]]; then
               printf '%s\n' 'negative-control head is not a single commit on the experiment base' >&2
